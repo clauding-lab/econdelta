@@ -58,6 +58,15 @@ Bangladesh-context calibration:
   about, or fold a doubt about one of these into a complaint about a different
   indicator: an id that reaches that downstream check under a name it cannot map is
   treated as an untrustworthy verdict and blocks the whole day's publication.
+- The indicators listed under INDICATORS WITHHELD BY THE PIPELINE TODAY below appear
+  in the history but are absent today on purpose. Their source has kept failing, the
+  pipeline republished the last good reading for as long as its hold-over window
+  allows, and it has now stopped rather than keep printing an old number. That
+  absence is already known and alerted on, and by itself it is not
+  publication-blocking. Report one in the normal way if you judge it matters: every
+  id you list is re-checked downstream against the pipeline's own record of what it
+  withheld. This note is only about the ids on that list; judge any other absence
+  exactly as you would have without it.
 
 Return ONLY a single JSON object, no commentary, no code fences. Schema:
 {{
@@ -78,6 +87,9 @@ Today's date (UTC): {today_str}
 
 FISCAL-YEAR-TO-DATE SERIES (cumulative; reset every 1 July — see the calibration note above):
 {cumulative_block}
+
+INDICATORS WITHHELD BY THE PIPELINE TODAY (source failed beyond the hold-over window):
+{withheld_block}
 
 TODAY'S PROPOSED DATA (the `.data` block of latest.json):
 {today_json}
@@ -167,6 +179,7 @@ def review_data(
     *,
     cumulative_ids: Iterable[str] | None = None,
     source_as_of_map: Mapping[str, Any] | None = None,
+    expired_ids: Iterable[str] | None = None,
     binary: str | None = None,
     model: str = "claude-opus-4-8",
     timeout_s: int = 600,
@@ -204,9 +217,15 @@ def review_data(
         else "(none declared for this run)"
     )
 
+    # Same principle as the cumulative block: name the ids from the run's own
+    # record so the prompt and the code-side excuse cannot drift apart.
+    withheld = sorted(expired_ids or ())
+    withheld_block = "\n".join(f"- {i}" for i in withheld) if withheld else "(none this run)"
+
     prompt = REVIEW_PROMPT.format(
         today_str=today_str,
         cumulative_block=cumulative_block,
+        withheld_block=withheld_block,
         today_json=today_json,
         n_days=len(history),
         history_json=history_json,

@@ -37,6 +37,24 @@ When something ships broken, when a methodology gap is exposed, or when a smoke 
 
 ## Entries (most recent first)
 
+## 2026-12-19 — A hold-over running out was a whole-run reject waiting for the reviewer's mood
+
+**Trigger:** a read-only catch-up on 19 Dec 2026 found three indicators (`food_oil_soybean`, `food_lentil_moong`, `debt_gdp_ratio`) on day 60 of their stale fallback, due to drop out at the 02:55 BDT run on 20 Dec.
+
+**What went wrong:** landmine 58 (Sept 2026) fixed the silence DURING a hold-over but left its end unhandled. On day 61 the key vanishes; the Opus reviewer compares against five archived bundles that still hold it and reports it missing; a missing id cannot be quarantined, so `quarantine_observations` hard-rejects. Landmine 58's own text described the 30 Aug `treasury_bill_outstanding` expiry as "a whole-run Opus hard reject" and nothing was built for it.
+
+**Lesson:** when a fix adds a window (hold for N days), design both edges. The far edge is a scheduled event, and a scheduled event must not depend on a non-deterministic reviewer to go well.
+
+**Second lesson, from the adversarial review of the fix:** the first draft cited the 19 Nov 2026 hard reject on `call_money_rate_14d` as "the same situation". It is not: that key is an optional tenor of a LIVE indicator, absent any day BB lists no 14-day deal. The draft prompt even told the reviewer that any absence not on the withheld list "is a real problem", which would have made that routine absence reject MORE often. Two failures that end in the same log line are not the same failure; check what produced the missing key before citing an incident as evidence.
+
+**Prevention:** `tests/test_expired_fallback_excuse.py` replays day 60, day 61, the day-one cases that must NOT be excused, and the `main()` reject path. When writing up an incident, grep the write-up for consequences stated but not handled ("…which is a hard reject") and open each as work.
+
+**Hotfix:** the run records a provable expiry (`EXPIRED_FALLBACK_ALERT_TYPE`), the reject path excuses only those ids (`_drop_expired_fallbacks`), the reviewer is told by name, and one Discord message fires the night a key drops out. Still open: fan-out and derived keys, and optional sub-keys of a live parent (landmine 62).
+
+**Cross-references:** AGENTS.md landmines 56, 57, 58, 62.
+
+---
+
 ## 2026-09-28 — The NBR year-to-date total was re-stamped with the run date every night
 
 **Trigger:** the R1 history scan and a controller check of the NBR card path during the data-reliability repair (owner decisions (d), (l), (m)).

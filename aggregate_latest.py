@@ -9,7 +9,7 @@ import os
 import re
 import sys
 from calendar import monthrange
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -190,6 +190,11 @@ DATE_FORM_STALE_GRACE_DAYS = 4
 # more. Each is a fresh process, so utils.notifier's in-memory (level, title)
 # dedup — which only lives as long as one process — cannot collapse them.
 STALE_FALLBACK_ALERT_STATE_PATH = REPO_ROOT / "data" / "stale_fallback_alert_state.json"
+# How far back `_load_last_good_snapshot` will reach for a reading to republish.
+STALE_FALLBACK_MAX_DAYS = 60
+# Raised by `_build_v3_blocks` when today's snapshot is bad AND the newest good
+# reading is PROVABLY older than that window, so the key is withheld from the bundle.
+EXPIRED_FALLBACK_ALERT_TYPE = "stale_fallback_expired"
 
 logger = logging.getLogger("aggregate_latest")
 
@@ -357,7 +362,8 @@ def _is_bad_snapshot(snapshot: dict) -> bool:
 
 
 def _load_last_good_snapshot(
-    indicator_id: str, *, max_days_back: int = 60, today: date | None = None
+    indicator_id: str, *, max_days_back: int = STALE_FALLBACK_MAX_DAYS,
+    today: date | None = None,
 ) -> dict | None:
     """Walk back through this indicator's per-day snapshots for the most recent good one.
 
@@ -396,6 +402,41 @@ def _load_last_good_snapshot(
         blob["_stale_from"] = path.stem  # e.g. "2026-04-29"
         return blob
     return None
+
+
+def _fallback_provably_expired(
+    indicator_id: str, *, today: date, max_days_back: int = STALE_FALLBACK_MAX_DAYS
+) -> bool:
+    """True only if the newest GOOD snapshot is readable, dated, and too old.
+
+    `_load_last_good_snapshot` returns None for several different reasons: the
+    newest good reading has aged out, there never was a good reading, a newer
+    file is unreadable, or a good reading carries no usable `scraped_at`. Only
+    the first is "a hold-over that ran out". The others are new or unknown
+    failures, and excusing those would wave through a source that broke
+    yesterday with no hold-over period at all (landmine 57: an excuse needs
+    evidence sized to what it excuses). Anything this cannot prove is False.
+    """
+    d = DATA_DIR / indicator_id
+    if not d.exists():
+        return False
+    for path in sorted(d.glob("*.json"), reverse=True):
+        try:
+            blob = json.loads(path.read_text())
+        except (json.JSONDecodeError, OSError):
+            return False
+        if not isinstance(blob, dict):
+            return False
+        if _is_bad_snapshot(blob):
+            continue
+        try:
+            scraped = datetime.fromisoformat(
+                blob["scraped_at"].replace("Z", "+00:00")
+            ).date()
+        except (KeyError, ValueError, AttributeError):
+            return False
+        return (today - scraped).days > max_days_back
+    return False
 
 
 def _iso_age_days(stamp: Any, today: date) -> int | None:
@@ -772,6 +813,75 @@ def _fully_excused_fy_reject(
     return raw_flagged_count > 0 and not flagged and bool(fy_excused)
 
 
+def _expired_fallback_names(alerts: list[Alert]) -> dict[str, str]:
+    """Every published name of an id this run withheld → the registry id behind it.
+
+    The reviewer sees the post-alias bundle and flags whichever name it noticed
+    (landmine 57), so an expired id's ``BRIEF_ALIASES`` / ``BRIEF_CONVERSIONS``
+    children vanish with it and must be excusable under their own names.
+    """
+    expired = {a.indicator_id for a in alerts if a.type == EXPIRED_FALLBACK_ALERT_TYPE}
+    # The helper is named for its first caller; the mapping it derives (alias or
+    # conversion child → parent) is not specific to cumulative series.
+    return {**{mid: mid for mid in expired}, **_cumulative_alias_parents(expired)}
+
+
+def _drop_expired_fallbacks(
+    flagged: list[str],
+    data: Mapping[str, Any],
+    observations: Mapping[str, Any],
+    expired_names: Mapping[str, str],
+) -> tuple[list[str], list[str], list[str]]:
+    """Remove flagged ids that are absent because THIS RUN withheld them.
+
+    Returns ``(still_flagged, excused, evidence)``.
+
+    When a source keeps failing, `_build_v3_blocks` republishes its last good
+    reading until that reading leaves the stale-fallback window, then skips the
+    indicator. The key is still in the archived bundles the reviewer compares
+    against, so the reviewer reports it missing — correctly — and a flagged id
+    that is absent from today's data cannot be quarantined, which makes
+    ``quarantine_observations`` hard-reject the whole run. On 19 Nov 2026 one
+    such id cost both nightly runs.
+
+    An id is excused only when ALL of these hold (landmine 57: an excuse needs
+    its own evidence):
+
+      * the run recorded it as withheld (``EXPIRED_FALLBACK_ALERT_TYPE``: today's
+        parse failed and the newest good reading is provably older than the
+        window), or it is an alias/unit-conversion child of an id that was;
+      * it is absent from today's ``data`` and has no observation — if the key
+        is present the reviewer is objecting to a VALUE, which is never excused;
+      * the registry id behind it is absent from ``data`` too.
+
+    The excuse never writes a value: it can only decline to treat a gap the
+    pipeline made on purpose as a failure. A field that vanished for any other
+    reason, and the empty id the decoder uses for an unmappable reject, pass
+    through untouched and still hard-reject.
+    """
+    still: list[str] = []
+    excused: list[str] = []
+    evidence: list[str] = []
+    for mid in flagged:
+        parent = expired_names.get(mid) if isinstance(mid, str) and mid else None
+        if (
+            parent is None
+            or mid in data
+            or mid in observations
+            or parent in data
+            or parent in observations
+        ):
+            still.append(mid)
+            continue
+        excused.append(mid)
+        via = "" if parent == mid else f" (published name of {parent})"
+        evidence.append(
+            f"{mid}{via}: withheld by this run — today's parse failed and no good "
+            "reading is left inside the stale-fallback window"
+        )
+    return still, excused, evidence
+
+
 def _quarantine_flagged(
     current: dict[str, Observation],
     flagged_ids: list[str],
@@ -864,6 +974,20 @@ def _build_v3_blocks(
                     "skipping %s — today bad and no good historical snapshot in last 60 days",
                     indicator_id,
                 )
+                # The run's own record that it withheld this key on purpose.
+                # `_drop_expired_fallbacks` reads it: without the record, the
+                # reviewer noticing the key gone is a whole-run hard reject
+                # (landmines 56, 58, 62). Recorded only when the hold-over
+                # provably ran out — a never-parsed source or an unreadable
+                # snapshot is a different failure and gets no record.
+                if _fallback_provably_expired(indicator_id, today=now.date()):
+                    alerts.append(
+                        Alert(
+                            indicator_id=indicator_id,
+                            type=EXPIRED_FALLBACK_ALERT_TYPE,
+                            severity="error",
+                        )
+                    )
                 continue
             age_days = _stale_fallback_age_days(historical, now.date())
             if age_days is not None and age_days >= STALE_FALLBACK_ALERT_DAYS:
@@ -1224,6 +1348,69 @@ def _notify_long_stale_fallbacks(
             "stale-fallback Discord message was NOT delivered — the alerts are in "
             "the bundle but nobody was paged for: %s",
             ", ".join(a.indicator_id for a in flagged),
+        )
+    return sent
+
+
+def _previous_published_data() -> dict[str, Any]:
+    """The `.data` block of the last accepted `latest.json`, or {} if unreadable."""
+    try:
+        blob = json.loads(LATEST_PATH.read_text())
+    except (OSError, ValueError):
+        return {}
+    data = blob.get("data") if isinstance(blob, dict) else None
+    return data if isinstance(data, dict) else {}
+
+
+def _notify_newly_expired(
+    alerts: list[Alert], previous_data: Mapping[str, Any], *, today: date | None = None
+) -> bool:
+    """One Discord message the night a held-over figure drops out of the bundle.
+
+    "Newly" means the id is withheld today but still in the last accepted
+    `latest.json`. A dead source stays dead for months, so naming every
+    withheld id every night would be muted within a week; the night it leaves
+    the bundle is the one moment a reader's page changes.
+
+    Deduped per day like `_notify_long_stale_fallbacks`, for the same reason:
+    the aggregate runs at least twice a night in separate processes, and if the
+    first run is rejected the id is still in `latest.json` for the second.
+
+    Returns True if a message was sent.
+    """
+    dropped = sorted(
+        a.indicator_id
+        for a in alerts
+        if a.type == EXPIRED_FALLBACK_ALERT_TYPE and a.indicator_id in previous_data
+    )
+    if not dropped:
+        return False
+    key = "aggregate_fallback_expired:" + ",".join(dropped)
+    if not should_alert_today(
+        key, STALE_FALLBACK_ALERT_STATE_PATH, today=today or date.today()
+    ):
+        logger.info(
+            "dropped-out Discord message already sent today for %s — not repeating",
+            ", ".join(dropped),
+        )
+        return False
+    lines = "\n".join(
+        f"• {mid}: last published {_alert_value(previous_data.get(mid))}" for mid in dropped
+    )
+    sent = notify(
+        "error",
+        "EconDelta: indicators dropped out of the bundle",
+        f"{len(dropped)} indicator(s) were being republished from an old reading "
+        "because their source keeps failing. That reading has now left the "
+        f"{STALE_FALLBACK_MAX_DAYS}-day stale-fallback window, so the key is "
+        "withheld from tonight's bundle. Once a run is accepted the bundle "
+        f"carries a gap instead of the old number:\n{lines}\n"
+        "The source has not parsed for the whole window — repoint it or retire "
+        "the indicator.",
+    )
+    if not sent:
+        logger.error(
+            "dropped-out Discord message was NOT delivered for: %s", ", ".join(dropped)
         )
     return sent
 
@@ -4426,6 +4613,8 @@ def main() -> int:
     data.update(data_additions)
 
     _notify_long_stale_fallbacks(alerts)
+    # Must read `latest.json` before this run overwrites it.
+    _notify_newly_expired(alerts, _previous_published_data())
 
     forex = snapshots.get("bb_forex")
     forex_status = sources_status.get("bb_forex")
@@ -4544,9 +4733,11 @@ def main() -> int:
             # alias/conversion names too — otherwise it is calibrated on
             # `tax_revenue` and flags `nbr_fytd_collected_cr`, the same number.
             reviewable_cumulative = cumulative_ids | set(cumulative_parent_of)
+            expired_names = _expired_fallback_names(alerts)
             verdict = review_data(
                 data, history, cumulative_ids=reviewable_cumulative,
                 source_as_of_map=source_as_of_map,
+                expired_ids=sorted(expired_names),
             )
             status = verdict.get("status", "ok")
             reason = verdict.get("reason", "")
@@ -4573,6 +4764,42 @@ def main() -> int:
                 # to decide breadth, and a run's alert should read the same way
                 # twice (landmine 57).
                 flagged = sorted({*flagged, *missing})
+                # Withheld-figure override (landmine 62): drop any flagged id
+                # that is absent because this run itself withheld it. It runs
+                # BEFORE the raw count is taken: breadth measures how much of
+                # today's DATA the reviewer distrusts, and a key the pipeline
+                # withheld is not today's data. It never touches a value that
+                # is in the bundle — it only stops a gap the pipeline made on
+                # purpose from being read as an unmappable field.
+                flagged, expired_excused, expired_evidence = _drop_expired_fallbacks(
+                    flagged, data, observations, expired_names
+                )
+                if expired_excused:
+                    logger.warning(
+                        "opus review overridden for %d withheld field(s): %s — "
+                        "each is absent because the run withheld it, not because "
+                        "today's data lost it | evidence: %s | reason: %s",
+                        len(expired_excused), expired_excused,
+                        "; ".join(expired_evidence), reason,
+                    )
+                    notify(
+                        "warning",
+                        "EconDelta published over an Opus reject (figures withheld on purpose)"
+                        if not flagged
+                        else "EconDelta: Opus flagged figures the pipeline withheld on purpose",
+                        f"reason: {reason}\nfields: {expired_excused}\n"
+                        + "\n".join(expired_evidence)
+                        + "\nthese were excused and nothing was substituted for them. "
+                        + (
+                            f"{len(flagged)} other flagged field(s) go on to the "
+                            f"normal reject path: {flagged}"
+                            if flagged
+                            else "No other field was flagged, so today's data "
+                            "publishes as-is. Read the reason above: if it objects "
+                            "to a VALUE without naming the field, that objection "
+                            "was not acted on."
+                        ),
+                    )
                 # Fiscal-year reset override (landmine 56): drop any flagged id
                 # whose "collapse" is a cumulative total restarting on 1 July,
                 # BEFORE quarantine gets the chance to substitute last FY's
@@ -4591,10 +4818,13 @@ def main() -> int:
                         "reset, not an anomaly | evidence: %s | reason: %s",
                         len(fy_excused), fy_excused, "; ".join(fy_evidence), reason,
                     )
-                fully_excused = _fully_excused_fy_reject(
+                fy_fully_excused = _fully_excused_fy_reject(
                     raw_flagged_count, flagged, fy_excused
                 )
-                if fully_excused:
+                # A reject is fully explained when nothing is left flagged and
+                # at least one override accounted for what the reviewer named.
+                fully_excused = fy_fully_excused or (not flagged and bool(expired_excused))
+                if fy_fully_excused:
                     logger.warning(
                         "opus review reject fully explained by the fiscal-year "
                         "reset (%s) — publishing today's data unchanged | reason: %s",
@@ -4650,6 +4880,10 @@ def main() -> int:
                         # actually blocked the run (landmine 57).
                         f"flagged: {raw_flagged_count} field(s) — {flagged}\n"
                         + (f"fiscal-year resets excused: {fy_excused}\n" if fy_excused else "")
+                        + (
+                            f"withheld figures excused: {expired_excused}\n"
+                            if expired_excused else ""
+                        )
                         + "keeping yesterday's latest.json — retry timers will re-run.",
                     )
                     # Landmine 53 (2026-08-31 frozen-yield-ladder incident): the
