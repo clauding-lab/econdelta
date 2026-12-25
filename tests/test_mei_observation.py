@@ -194,3 +194,109 @@ def test_mei_revision_suffix_sets_release_status(marker, expected):
     from parsers.mei_observation import _release_status
 
     assert _release_status(marker) == expected
+
+
+# ---------------------------------------------------------------------------
+# Deficit financing after BB's August 2026 redesign: the row-label column is
+# headed "Period" (was "FY"), and the year-to-date rows are worded differently
+# in almost every issue. Both fixtures are page 15 of the real report.
+# ---------------------------------------------------------------------------
+OCTOBER = ROOT / "tests/_pdfs/bb_mei_2026_october_p15.pdf"
+NOVEMBER = ROOT / "tests/_pdfs/bb_mei_2026_november_p15.pdf"
+
+
+@pytest.mark.parametrize(
+    ("path", "period", "column", "expected"),
+    [
+        (OCTOBER, date(2026, 9, 30), "banking system", 48_035.0),
+        (OCTOBER, date(2026, 9, 30), "non-bank", 6_725.0),
+        (OCTOBER, date(2026, 9, 30), "Total net domestic financing", 54_760.0),
+        (OCTOBER, date(2026, 9, 30), "Net foreign financing", -2_834.0),
+        (NOVEMBER, date(2026, 10, 31), "banking system", 60_960.0),
+        (NOVEMBER, date(2026, 10, 31), "non-bank", 8_016.0),
+        (NOVEMBER, date(2026, 10, 31), "Total net domestic financing", 68_976.0),
+        (NOVEMBER, date(2026, 10, 31), "Net foreign financing", -2_971.0),
+    ],
+)
+def test_period_headed_deficit_table_reads_the_newest_year_to_date_row(
+    path, period, column, expected,
+):
+    result = parse(
+        path, table="deficit_financing", row="latest_fy", column=column,
+        unit="BDT crore cumulative",
+    )
+    assert (result.value, result.source_as_of, result.unit) == (
+        expected, period, "BDT crore cumulative",
+    )
+
+
+def _deficit(*labels: str, heading: str = "Period"):
+    """Read a small deficit table whose rows carry the values 1, 2, 3, ..."""
+    from parsers.mei_observation import _select_observation
+
+    table = [["(Crore Taka)", None], [heading, "Banking System 1/"]]
+    table += [[label, str(value)] for value, label in enumerate(labels, 1)]
+    return _select_observation(table, selector={
+        "table": "deficit_financing", "row": "latest_fy",
+        "column": "banking system", "unit": "BDT crore cumulative",
+    })
+
+
+@pytest.mark.parametrize(
+    ("prior", "latest", "period"),
+    [  # every wording BB printed between the January and November 2026 issues
+        ("July-December of FY 25", "July-December of FY 26", date(2025, 12, 31)),
+        ("July-February of FY 25", "July-February of FY 26", date(2026, 2, 28)),
+        ("July-May of FY 25", "July-May of FY 26", date(2026, 5, 31)),
+        ("July FY26", "July FY27", date(2026, 7, 31)),
+        ("July-August, FY26", "July-August, FY27", date(2026, 8, 31)),
+        ("July–October, FY26", "July–October, FY27P", date(2026, 10, 31)),
+    ],
+)
+def test_every_year_to_date_wording_bb_uses_is_dated_by_its_own_last_month(
+    prior, latest, period,
+):
+    result = _deficit("FY25", prior, latest)
+    assert (result.value, result.source_as_of) == (3.0, period)
+
+
+@pytest.mark.parametrize("label", [
+    "Jul-Oct FY27", "July-Octobr, FY27", "July to October FY27", "FY27 (July-October)",
+    "FY27, July-October", "Q1, FY27", "Up to October, FY27", "August, FY27", "FY27*", "",
+])
+def test_a_figures_row_with_an_unreadable_label_fails_and_never_falls_back(label):
+    with pytest.raises(ParseError, match="unreadable MEI deficit row"):
+        _deficit("FY 26", label)
+
+
+def test_the_column_number_row_is_not_mistaken_for_figures():
+    assert _deficit("1", "FY 26").source_as_of == date(2026, 6, 30)
+
+
+@pytest.mark.parametrize("printed", ["-2,971", "−2971", "–2971", "- 2971", "(2,971)"])
+def test_a_minus_sign_survives_however_bb_typesets_it(printed):
+    from parsers.mei_observation import _numeric
+
+    assert _numeric(printed) == -2_971.0
+
+
+def test_a_failed_read_says_why_in_the_error():
+    with pytest.raises(ParseError, match="unit does not prove"):
+        parse(NOVEMBER, table="deficit_financing", row="latest_fy",
+              column="banking system", unit="USD million")
+
+
+@pytest.mark.parametrize(
+    ("indicator_id", "value"),
+    [  # the first two were printed by BB: July-October FY27, July-December FY25
+        ("foreign_borrowing_for_budget_deficit", -2_971.0),
+        ("bank_borrowing_for_deficit_financing", -10_001.7),
+        # Domestic is the sum of the two, so it can go negative with them.
+        ("domestic_borrowing_for_budget_deficit", -2_000.0),
+    ],
+)
+def test_net_repayment_is_inside_the_registry_range(indicator_id, value):
+    registry = json.loads((ROOT / "config/sources-v3.json").read_text())
+    entry = next(i for i in registry["indicators"] if i["id"] == indicator_id)
+    low, high = entry["parse"]["valid_range"]
+    assert low <= value <= high
