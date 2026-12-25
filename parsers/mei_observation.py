@@ -44,7 +44,12 @@ def _norm(value: object) -> str:
 
 
 def _numeric(value: object) -> float:
-    match = _NUMBER.search(str(value or "").replace("\n", " "))
+    # Net repayment is a real reading, so a minus sign must never be lost to
+    # typography: a Unicode minus or en dash, a gap after it, or "(2,971)".
+    text = re.sub(r"[−–]", "-", str(value or "").replace("\n", " ")).strip()
+    text = re.sub(r"^-\s+", "-", text)
+    text = re.sub(r"^\((\d[\d,]*(?:\.\d+)?)\)$", r"-\1", text)
+    match = _NUMBER.search(text)
     if not match:
         raise ParseError(f"selected MEI cell has no number: {value!r}")
     return float(match.group().replace(",", ""))
@@ -73,6 +78,14 @@ def _header_rows(table: list[list[object]]) -> list[tuple[int, list[object]]]:
 # editions); the reserve-money table never has it.
 _TABLE_MARKERS = {"money_credit": "private sector"}
 
+# Rows of the deficit-financing table, as casefolded text. BB rewords the
+# year-to-date rows from issue to issue ("July-May of FY 26", "July FY27",
+# "July-October, FY27"), so the last month is read from the label itself.
+_FULL_FY_ROW = re.compile(r"fy\s*\d{2}(?:[pr]\d*)?")
+_YTD_FY_ROW = re.compile(
+    r"july(?:\s*[-–]\s*(?P<last>[a-z]+))?(?:\s*,\s*|\s+of\s+|\s+)fy\s*\d{2}(?:[pr]\d*)?"
+)
+
 _DATA_CELL = re.compile(r"^\(?[-+]?\d")
 
 
@@ -95,6 +108,27 @@ def _row_label(row: list[object]) -> str:
     return " ".join(parts)
 
 
+def _deficit_row_period(row: list[object]) -> date | None:
+    """The period end of a deficit-financing row, or None if it is not a data row.
+
+    A complete FY row ends 30 June; a year-to-date row ends with its own last
+    month. A row that carries figures under a label we cannot read raises:
+    skipping it would quietly publish an older row as the latest.
+    """
+    label = _norm(row[0]) if row else ""
+    fy = parse_fy_end(label)
+    if _FULL_FY_ROW.fullmatch(label) and fy is not None:
+        return fy_month_end(fy, 6)
+    # Captions, notes and the "1 | 2 | 3 | 4 = 2+3" column-number row.
+    if label.isdigit() or not any(_DATA_CELL.match(_norm(cell)) for cell in row[1:]):
+        return None
+    match = _YTD_FY_ROW.fullmatch(label)
+    month = _MONTHS.get(match["last"] or "july") if match else None
+    if fy is None or month is None:
+        raise ParseError(f"unreadable MEI deficit row label {label!r}")
+    return fy_month_end(fy, month)
+
+
 def _row_index(table: list[list[object]], label: str, *, strategy: str | None = None) -> tuple[int, date | None]:
     needle = _norm(label)
     matches: list[tuple[int, date | None]] = []
@@ -106,21 +140,9 @@ def _row_index(table: list[list[object]], label: str, *, strategy: str | None = 
         next_first = _row_label(next_row) if next_row else ""
         joined = f"{first} {next_first}".strip()
         if strategy == "latest_fy":
-            if not re.fullmatch(
-                r"(?:fy\s*\d{2}(?:[PR]\d*)?|july\s*[-–]\s*may\s+of\s+fy\s*\d{2}(?:[PR]\d*)?)",
-                first,
-                re.IGNORECASE,
-            ):
+            period = _deficit_row_period(row)
+            if period is None:
                 continue
-            fy = parse_fy_end(first)
-            if fy is None:
-                continue
-            # A complete FY row ends 30 June. A July-May row ends 31 May;
-            # it keeps its actual partial-period end, even when FY26 is latest.
-            if re.search(r"\bjuly\s*[-–]\s*may\b", first):
-                period = fy_month_end(fy, 5)
-            else:
-                period = fy_month_end(fy, 6)
             matches.append((index, period))
         # A label may wrap onto the next row ("B. Deposits of the" /
         # "banking system"), so the joined text can match. But a needle that
@@ -212,10 +234,12 @@ def _select_observation(
         row_index, period = _row_index(
             table, row_selector or "FY", strategy="latest_fy",
         )
+        # The label column is headed "FY" up to the July 2026 issue and
+        # "Period" since August 2026.
         head_row = next((
-            row for _, row in _header_rows(table)
+            row for row in table
             if any("particulars" in _norm(c) for c in row)
-            or (row and _norm(row[0]) == "fy")
+            or (row and _norm(row[0]) in {"fy", "period"})
         ), None)
         if head_row is None:
             raise ParseError("MEI deficit table is missing its column header")
@@ -305,6 +329,7 @@ class MeiObservationParser:
         if heading is None:
             raise ParseError(f"unknown MEI table selector {selector['table']!r}")
         matches: list[ParseResult] = []
+        rejected: list[str] = []
         with pdfplumber.open(artifact.artifact_path) as pdf:
             for page in pdf.pages:
                 page_text = _norm(page.extract_text() or "")
@@ -318,11 +343,13 @@ class MeiObservationParser:
                                 page.extract_text() or "", str(selector["table"]),
                             ),
                         )
-                    except ParseError:
+                    except ParseError as exc:
+                        rejected.append(str(exc))
                         continue
                     matches.append(result)
         if not matches:
-            raise ParseError(f"no MEI table matched selector {selector!r}")
+            why = "; ".join(dict.fromkeys(rejected)) or "no table under that heading"
+            raise ParseError(f"no MEI table matched selector {selector!r}: {why}")
         if len(matches) != 1:
             raise ParseError(f"ambiguous MEI table for selector {selector!r}")
         return matches[0]
