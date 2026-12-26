@@ -37,6 +37,24 @@ When something ships broken, when a methodology gap is exposed, or when a smoke 
 
 ## Entries (most recent first)
 
+## 2026-12-26 — The page still loaded and the PDF still parsed, but the shape had changed
+
+**Trigger:** a read-only check of the 26 Dec run. The run was green, but the log showed `private_sector_credit_yoy_pct` on day 18 of its hold-over and `remittance_by_country` held back by the cumulative guard.
+
+**What went wrong:** two separate faults with one pattern. (1) From 8 Dec BB showed its monetary survey ten rows at a time in the browser, so our saved page ended before the row we read. (2) In the August 2026 issue BB swapped the two fiscal years in its remittance table. That figure was still read by an LLM following "go to page 27, first table", and it picked either year from night to night.
+
+**Lesson:** when a source changes how it presents a table, a fetch can succeed and still be incomplete, and a loose instruction can succeed and still be wrong. Make the reader prove it has the whole table and the right period.
+
+**Second lesson:** a guard that keeps the last good value can hide an unstable reader. The log said "cumulative regression" on and off from 26 Nov; the real message was that one unchanged document was giving two answers. If a value changes while the source file does not, suspect the reader, not the source.
+
+**Prevention:** `TestPagedTable` in `tests/test_html_dated_table_row.py` and the paged-table tests in `tests/test_html_fetcher.py`; the remittance tests in `tests/test_mei_observation.py` cover both table orders with real BB pages.
+
+**Hotfix:** landmine 64 (paged tables), and a deterministic reader for the remittance table in a companion PR. The stored 2026-10-31 remittance row (1.619, should be 2.199) needs a separate approved repair.
+
+**Cross-references:** AGENTS.md landmines 52, 56, 63, 64.
+
+---
+
 ## 2026-12-19 — A hold-over running out was a whole-run reject waiting for the reviewer's mood
 
 **Trigger:** a read-only catch-up on 19 Dec 2026 found three indicators (`food_oil_soybean`, `food_lentil_moong`, `debt_gdp_ratio`) on day 60 of their stale fallback, due to drop out at the 02:55 BDT run on 20 Dec.
