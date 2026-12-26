@@ -1078,16 +1078,15 @@
       "id": "excess_liquid_asset_total_minimum",
       "name": "Excess Liquid Asset (Total-Minimum)",
       "domain": "monetary_aggregates",
-      "cadence": "monthly",
+      "cadence": "quarterly",
       "fetch": {
         "type": "pdf",
         "url": "https://www.bb.org.bd/en/index.php/publication/publictn/3/11",
-        "task": "Go to page 5 of the doc, first table, last two columns",
+        "task": "{\"table\":\"liquid_assets\",\"row\":\"Total\",\"column\":\"excess\",\"unit\":\"BDT crore\"}",
         "discover": "latest_pdf_link"
       },
       "parse": {
-        "deterministic": "pdf_table_row",
-        "llm_prompt": "pdf_table_row.txt",
+        "deterministic": "mei_observation",
         "value_type": "amount_bdt_crore",
         "valid_range": [
           0.0,
@@ -1290,12 +1289,11 @@
       "fetch": {
         "type": "pdf",
         "url": "https://www.bb.org.bd/en/index.php/publication/publictn/3/11",
-        "task": "Go to page 24 of the doc, Component 13 (Category-wise breakdown of custom-based import)",
+        "task": "{\"table\":\"import_categories\",\"row\":\"TOTAL\",\"column\":\"latest_fytd\",\"unit\":\"USD billion\"}",
         "discover": "latest_pdf_link"
       },
       "parse": {
-        "deterministic": "pdf_table_row",
-        "llm_prompt": "pdf_table_row.txt",
+        "deterministic": "mei_observation",
         "value_type": "amount_usd_bn",
         "valid_range": [
           0.0,
