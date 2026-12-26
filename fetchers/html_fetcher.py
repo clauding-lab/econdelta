@@ -8,6 +8,10 @@ For Akamai/Radware-protected pages (www.bb.org.bd/en/...), the first visit
 returns a 313-byte challenge page that runs JS to set TSPD cookies; the
 second visit returns the real content. We detect the challenge HTML
 ('Pardon' or 'support ID is:') and reload once to absorb it.
+
+Some BB pages page their table in the browser (DataTables, ten rows at a
+time), so the rendered HTML holds only the first page of rows. We ask the
+table for every row before saving it (AGENTS.md landmine 64).
 """
 from __future__ import annotations
 
@@ -16,7 +20,8 @@ import logging
 from datetime import datetime, timezone
 from pathlib import Path
 
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import Error as PlaywrightError
+from playwright.sync_api import Page, sync_playwright
 from playwright_stealth import Stealth
 
 from fetchers.base import FetchError, FetchResult
@@ -35,6 +40,58 @@ _CHALLENGE_SETTLE_MS = 10_000
 
 # Time after reload for the real page to render before reading content().
 _RELOAD_SETTLE_MS = 8_000
+
+
+# Shows every row of each browser-paged DataTables table, and reports any table
+# that still hides rows. A server-side table is left alone: showing all of it
+# would mean new requests to the source.
+_SHOW_ALL_ROWS_JS = """() => {
+  const DT = window.DataTable || (window.jQuery && window.jQuery.fn.dataTable);
+  const incomplete = [];
+  let expanded = false;
+  if (!DT || !DT.tables) return {expanded, incomplete};
+  for (const node of DT.tables()) {
+    const api = new DT.Api(node);
+    let error = null;
+    try {
+      const before = api.page.info();
+      if (before.pages > 1 && !before.serverSide) {
+        api.page.len(-1).draw();
+        expanded = true;
+      }
+    } catch (e) { error = String(e); }
+    const info = api.page.info();
+    if (info.end < info.recordsDisplay) {
+      incomplete.push({id: node.id, shown: info.end, total: info.recordsDisplay,
+                       server_side: info.serverSide, error});
+    }
+  }
+  return {expanded, incomplete};
+}"""
+
+
+def _with_all_table_rows(page: Page, html: str, indicator_id: str) -> str:
+    """Return the page's HTML with every row of its paged tables showing.
+
+    Best effort: ``html`` is a good copy already in hand, so it is returned
+    unchanged when nothing was expanded or the page cannot be read again. The
+    parser decides whether the rows it needs are there; failing the fetch here
+    would also lose pages whose figure is on the first page of rows.
+    """
+    try:
+        result = page.evaluate(_SHOW_ALL_ROWS_JS)
+        if result["expanded"]:
+            html = page.content()
+    except PlaywrightError as e:
+        logger.warning("could not show every table row for %s: %s", indicator_id, e)
+        return html
+    for table in result["incomplete"]:
+        logger.warning(
+            "%s: table %r still shows only %s of %s rows (server_side=%s, error=%s)",
+            indicator_id, table["id"], table["shown"], table["total"],
+            table["server_side"], table["error"],
+        )
+    return html
 
 
 def _is_challenge(html: str) -> bool:
@@ -95,6 +152,8 @@ def fetch_html(
                         "challenge persisted after reload for %s — saving challenge page; downstream will needs_review",
                         indicator_id,
                     )
+            if not _is_challenge(html):
+                html = _with_all_table_rows(page, html, indicator_id)
             browser.close()
     except Exception as e:
         raise FetchError(f"playwright fetch failed for {url}: {e}") from e

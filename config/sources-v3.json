@@ -902,7 +902,6 @@
       },
       "parse": {
         "deterministic": "html_dated_table_row",
-        "llm_prompt": "html_table_row.txt",
         "value_type": "percent",
         "valid_range": [
           -30.0,

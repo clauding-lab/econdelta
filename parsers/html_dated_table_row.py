@@ -99,6 +99,12 @@ _INSTRUCTION_RE = re.compile(
     r'(?:\s+section="(?P<section>[^"]+)")?'
     r"\s+col=(?P<col>\S+)"
 )
+# DataTables' own footer line. BB pages the table in the browser, so a capture
+# can hold only the first page of rows.
+_ROWS_SHOWN_RE = re.compile(
+    r"showing\s+([\d,]+)\s+to\s+([\d,]+)\s+of\s+([\d,]+)\s+entries"
+    r"(?:\s+\(filtered from\s+([\d,]+))?", re.IGNORECASE,
+)
 _VALID_COLS = frozenset({"latest", "yoy_pct", "mom_pct"})
 
 
@@ -260,6 +266,18 @@ def _find_row_value(
     )
 
 
+def _require_every_row(footer_text: str) -> None:
+    """Refuse a table that hides rows: the wanted row may be missing, or its
+    same-named twin may be hidden, which would defeat the ambiguity check."""
+    match = _ROWS_SHOWN_RE.search(footer_text)
+    if match is None:
+        return
+    first, last, listed, unfiltered = (int((n or "0").replace(",", "")) for n in match.groups())
+    shown, total = last - first + 1, max(listed, unfiltered)
+    if shown < total:
+        raise ParseError(f"table shows {shown} of {total} rows (paged in the browser)")
+
+
 @register("html_dated_table_row")
 class HtmlDatedTableRowParser:
     def parse(self, artifact: FetchResult, instruction: str) -> ParseResult:
@@ -270,6 +288,8 @@ class HtmlDatedTableRowParser:
         table = soup.find("table", id="sortableTable")
         if table is None:
             raise ParseError('no <table id="sortableTable"> found (page structure changed?)')
+        footer = soup.find(id="sortableTable_info")
+        _require_every_row(footer.get_text(" ", strip=True) if footer else "")
 
         rows = [
             [c.get_text(strip=True) for c in tr.find_all(["td", "th"])]

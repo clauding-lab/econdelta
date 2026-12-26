@@ -9,6 +9,7 @@ the real producer's column/row semantics without anyone noticing.
 """
 from __future__ import annotations
 
+import json
 from datetime import date, datetime, timezone
 from pathlib import Path
 
@@ -185,6 +186,63 @@ class TestMonetarySurveyFixture:
             'row="Claims on Private Sector" section="deposit money banks" col=yoy_pct',
         )
         assert r.value == pytest.approx(4.53)  # unchanged from the trimmed-fixture assertion
+
+
+class TestPagedTable:
+    """From 2026-12-08 BB pages this table ten rows at a time in the browser, so
+    a plain capture ends before the banks' section. Real captures, both."""
+
+    CREDIT = 'row="Claims on Private Sector" section="deposit money banks" col=yoy_pct'
+
+    def test_all_rows_shown_reads_the_banks_row(self):
+        r = get_parser("html_dated_table_row").parse(
+            _artifact("bb_monetarysurvey_all_rows_2026-12.html"), self.CREDIT,
+        )
+        assert r.value == pytest.approx(4.42)
+        assert r.source_as_of == date(2026, 10, 31)
+
+    def test_yoy_agrees_with_the_levels_on_the_same_row(self):
+        level = get_parser("html_dated_table_row").parse(
+            _artifact("bb_monetarysurvey_all_rows_2026-12.html"),
+            'row="Claims on Private Sector" section="deposit money banks" col=latest',
+        )
+        assert (level.value / 17510618 - 1) * 100 == pytest.approx(4.42, abs=0.005)
+
+    def test_paged_table_raises_and_says_why(self):
+        with pytest.raises(ParseError, match="shows 10 of 19 rows"):
+            get_parser("html_dated_table_row").parse(
+                _artifact("bb_monetarysurvey_paged_2026-12.html"), self.CREDIT,
+            )
+
+    def test_paged_table_never_returns_the_visible_twin_row(self):
+        """Without section=, only Bangladesh Bank's own row is visible, so the
+        ambiguity check cannot see its twin and would publish 16.26."""
+        with pytest.raises(ParseError, match="shows 10 of 19 rows"):
+            get_parser("html_dated_table_row").parse(
+                _artifact("bb_monetarysurvey_paged_2026-12.html"),
+                'row="Claims on Private Sector" col=yoy_pct',
+            )
+
+
+class TestHiddenRowsAreRefused:
+    @pytest.mark.parametrize("footer", [
+        "Showing 1 to 10 of 19 entries",
+        "Showing 1 to 10 of 10 entries (filtered from 19 total entries)",
+    ])
+    def test_footer_that_admits_hidden_rows_is_refused(self, footer):
+        with pytest.raises(ParseError, match="shows 10 of 19 rows"):
+            m._require_every_row(footer)
+
+    @pytest.mark.parametrize("footer", ["", "Showing 1 to 19 of 19 entries"])
+    def test_complete_table_is_accepted(self, footer):
+        m._require_every_row(footer)
+
+    def test_registry_entry_never_asks_an_llm(self):
+        """On a paged page the LLM sees only Bangladesh Bank's own row (16.26),
+        which is inside valid_range. Failing holds the last good value instead."""
+        config = json.loads((FIXTURES_DIR.parents[1] / "config/sources-v3.json").read_text())
+        entry = next(i for i in config["indicators"] if i["id"] == "private_sector_credit_yoy_pct")
+        assert "llm_prompt" not in entry["parse"]
 
 
 class TestBracketedLetterSectionKnownLimitation:
