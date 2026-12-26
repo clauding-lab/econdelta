@@ -36,17 +36,21 @@ from __future__ import annotations
 
 import calendar
 import logging
+import math
 import re
 import sys
 import zipfile
 from datetime import date, datetime, timezone
 from io import BytesIO
+from pathlib import Path
 from xml.etree import ElementTree as ET
 
 import requests
 
 from utils.ipv4 import force_ipv4_only
 from utils.notifier import notify
+from utils.revisions import find_revisions, report_revisions
+from utils.supabase_reader import get_metric_history_at
 from utils.supabase_writer import upsert_metric_history, verify_landed_count
 
 logger = logging.getLogger("world_bank_pink_sheet")
@@ -89,6 +93,24 @@ TARGETS: dict[str, tuple[str, tuple[float, float]]] = {
     "Palm oil": ("palm_oil_price_usd_mt", (200.0, 3000.0)),
     "Wheat, US SRW": ("wheat_price_usd_mt", (80.0, 1000.0)),
 }
+
+_SOURCE = "World Bank Pink Sheet"
+
+# The World Bank corrects old months. Largest believable correction per price, set
+# from what it really did to 2026 (LNG up to 17%, palm oil 3%, wheat none).
+REVISION_LIMITS: dict[str, float] = {
+    "lng_price_usd_mmbtu": 0.25,
+    "palm_oil_price_usd_mt": 0.10,
+    "wheat_price_usd_mt": 0.10,
+}
+_PLAIN_NAMES = {
+    "lng_price_usd_mmbtu": "Gas (LNG, $ per mmbtu)",
+    "palm_oil_price_usd_mt": "Palm oil ($ per tonne)",
+    "wheat_price_usd_mt": "Wheat ($ per tonne)",
+}
+REVISION_MONTHS = 12
+_REVISION_READ_TIMEOUT = 10  # seconds; the whole job is killed at 120
+REVISION_LOG = Path(__file__).resolve().parents[1] / "data/revisions/world_bank_pink_sheet.jsonl"
 
 # Row where the commodity-name header lives, and where the unit labels live, on the
 # "Monthly Prices" sheet (1-indexed). Data rows (period in column A) start after.
@@ -210,21 +232,10 @@ def _period_to_as_of(period: str) -> date:
     return date(year, month, last_day)
 
 
-def parse_pink_sheet(
-    workbook_bytes: bytes,
-    *,
-    targets: dict[str, tuple[str, tuple[float, float]]] = TARGETS,
-    sheet_name: str = PRICES_SHEET_NAME,
-) -> tuple[dict[str, float], date]:
-    """Extract {metric_id: latest_value} + the latest-period as_of from the workbook.
-
-    Pure-ish (only reads the in-memory bytes, no network) so it unit-tests against a
-    captured fixture with NO egress. Header-LABEL matching (landmine E): each target
-    commodity is located by its name in the header row, not a fixed column index.
-    Drops a target whose latest value is out of its valid_range (defensive — a band
-    miss usually means the column shifted). Raises FetchError if NO target resolves
-    or the sheet/headers are missing.
-    """
+def _price_table(
+    workbook_bytes: bytes, targets: dict[str, tuple[str, tuple[float, float]]], sheet_name: str
+) -> tuple[dict[int, dict[str, str]], dict[str, str], list[tuple[int, str]]]:
+    """The sheet's rows, each target label's column, and its (row, period) pairs."""
     zf = zipfile.ZipFile(BytesIO(workbook_bytes))
     shared = _load_shared_strings(zf)
     sheet_path = _resolve_sheet_path(zf, sheet_name)
@@ -247,7 +258,7 @@ def parse_pink_sheet(
     if missing_labels:
         logger.warning("Pink Sheet header missing labels: %s", sorted(missing_labels))
 
-    # Find the LATEST data row: the max row whose column A is a YYYYMmm period.
+    # Data rows are the ones whose column A is a YYYYMmm period.
     period_rows = [
         (rnum, cells["A"])
         for rnum, cells in rows.items()
@@ -255,6 +266,25 @@ def parse_pink_sheet(
     ]
     if not period_rows:
         raise FetchError(f"no period (YYYYMmm) data rows found on sheet {sheet_name!r}")
+    return rows, label_to_col, period_rows
+
+
+def parse_pink_sheet(
+    workbook_bytes: bytes,
+    *,
+    targets: dict[str, tuple[str, tuple[float, float]]] = TARGETS,
+    sheet_name: str = PRICES_SHEET_NAME,
+) -> tuple[dict[str, float], date]:
+    """Extract {metric_id: latest_value} + the latest-period as_of from the workbook.
+
+    Pure-ish (only reads the in-memory bytes, no network) so it unit-tests against a
+    captured fixture with NO egress. Header-LABEL matching (landmine E): each target
+    commodity is located by its name in the header row, not a fixed column index.
+    Drops a target whose latest value is out of its valid_range (defensive — a band
+    miss usually means the column shifted). Raises FetchError if NO target resolves
+    or the sheet/headers are missing.
+    """
+    rows, label_to_col, period_rows = _price_table(workbook_bytes, targets, sheet_name)
     latest_rnum, latest_period = max(period_rows, key=lambda rp: rp[0])
     as_of = _period_to_as_of(latest_period)
     latest_cells = rows[latest_rnum]
@@ -286,6 +316,54 @@ def parse_pink_sheet(
     return out, as_of
 
 
+def parse_recent_months(
+    workbook_bytes: bytes, *, months: int = REVISION_MONTHS
+) -> dict[str, dict[date, float | None]]:
+    """{metric_id: {month_end: price}} for the newest ``months`` months.
+
+    None where the sheet has no number. A price outside the metric's valid_range
+    is kept: the comparison must report it, not lose it.
+    """
+    rows, label_to_col, period_rows = _price_table(workbook_bytes, TARGETS, PRICES_SHEET_NAME)
+    newest = sorted(period_rows)[-months:]
+    out: dict[str, dict[date, float]] = {}
+    for label, column in label_to_col.items():
+        prices: dict[date, float | None] = {}
+        for row_number, period in newest:
+            try:
+                value = float(rows[row_number].get(column, ""))
+            except ValueError:
+                value = math.nan
+            prices[_period_to_as_of(period)] = value if math.isfinite(value) else None
+        out[TARGETS[label][0]] = prices
+    return out
+
+
+def check_revisions(workbook_bytes: bytes, saved_as_of: date) -> None:
+    """Report older months the World Bank has corrected.
+
+    Never writes a price. Runs after the nightly save, and a fault here is a
+    warning, not a failed run.
+    """
+    try:
+        official = {
+            metric_id: {day: value for day, value in months.items() if day < saved_as_of}
+            for metric_id, months in parse_recent_months(workbook_bytes).items()
+        }
+        stored = get_metric_history_at(
+            [(metric_id, day.isoformat()) for metric_id, months in official.items() for day in months],
+            timeout=_REVISION_READ_TIMEOUT,
+        )
+        findings = find_revisions(stored, official, limits=REVISION_LIMITS, source=_SOURCE)
+        reported = report_revisions(
+            findings, log_path=REVISION_LOG, name="World Bank prices", labels=_PLAIN_NAMES)
+        logger.info("revision check: %d differ, %d newly reported", len(findings), reported)
+    except Exception as e:  # noqa: BLE001 - a report must not fail the save
+        logger.exception("World Bank revision check failed")
+        notify("warning", "world_bank_pink_sheet revision check failed",
+               f"The nightly prices were saved. Only the check of older months failed: {type(e).__name__}")
+
+
 def upsert_commodities(values: dict[str, float], as_of: date) -> int:
     """Upsert each {metric_id: value} as one metric_history row stamped at as_of.
 
@@ -297,7 +375,7 @@ def upsert_commodities(values: dict[str, float], as_of: date) -> int:
     n = upsert_metric_history(
         data=values,
         as_of=as_of,
-        source="World Bank Pink Sheet",
+        source=_SOURCE,
         source_as_of_map={metric_id: as_of for metric_id in values},
         ingested_at=write_ts,
         # stdlib zipfile/xml.etree parse of the .xlsx — no LLM call.
@@ -331,6 +409,7 @@ def main() -> int:
 
     written = upsert_commodities(values, as_of)
     logger.info("upserted %d rows into metric_history", written)
+    check_revisions(workbook_bytes, as_of)
     return 0
 
 
