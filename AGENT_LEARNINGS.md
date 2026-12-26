@@ -45,7 +45,7 @@ When something ships broken, when a methodology gap is exposed, or when a smoke 
 
 **Lesson:** a date must come from the same place as its number. A document-level date is a guess about every table inside it.
 
-**Second lesson:** a wrong date breaks things far away. `slr_utilisation_pct` went missing on 19 October because it needs two inputs with the same date, and nobody linked the two.
+**Second lesson:** a wrong date breaks things far away. `slr_utilisation_pct` has needed two inputs with the same date since #137 (merged 20 October), so it went missing, and nobody linked the two. Before #137 it had quietly divided July's liquidity by August's deposits for 20 days.
 
 **Prevention:** `tests/test_mei_table_periods.py` reads real pages from the June, July, August, October and November issues, including the one that reprinted an old table.
 

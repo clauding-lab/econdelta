@@ -165,3 +165,16 @@ def test_excess_liquidity_refuses_rather_than_guessing(changes):
     assert _select_observation(_liquidity_table(), selector=selector).value == pytest.approx(480_442)
     with pytest.raises(ParseError):
         _select_observation(_changed(_liquidity_table(), changes), selector=selector)
+
+
+@pytest.mark.parametrize("metric_id", [LIQUIDITY, "banking_excess_liquid"])
+def test_normal_publication_lag_is_not_reported_as_stale(metric_id):
+    """BB's November issue arrived 23 December carrying end-October liquidity,
+    and the October issue still carried end August. Honest dates must not alarm
+    on arrival, but a dead source must."""
+    from sentinel.cadence import load_cadence_map, resolve_cadence
+    from sentinel.freshness import is_breach
+    cadence = resolve_cadence(metric_id, load_cadence_map())
+    assert not is_breach(date(2026, 10, 31), cadence, date(2026, 12, 26))
+    assert not is_breach(date(2026, 8, 31), cadence, date(2026, 12, 22))
+    assert is_breach(date(2026, 8, 31), cadence, date(2027, 3, 1))

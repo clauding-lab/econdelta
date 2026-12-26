@@ -1078,7 +1078,7 @@
       "id": "excess_liquid_asset_total_minimum",
       "name": "Excess Liquid Asset (Total-Minimum)",
       "domain": "monetary_aggregates",
-      "cadence": "monthly",
+      "cadence": "quarterly",
       "fetch": {
         "type": "pdf",
         "url": "https://www.bb.org.bd/en/index.php/publication/publictn/3/11",
