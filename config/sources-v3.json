@@ -1371,12 +1371,11 @@
       "fetch": {
         "type": "pdf",
         "url": "https://www.bb.org.bd/en/index.php/publication/publictn/3/11",
-        "task": "Go to page 27 of the doc, first table",
+        "task": "{\"table\":\"remittance_by_country\",\"row\":\"K.S.A.\",\"column\":\"latest_fytd\",\"unit\":\"USD billion\"}",
         "discover": "latest_pdf_link"
       },
       "parse": {
-        "deterministic": "pdf_table_row",
-        "llm_prompt": "pdf_table_row.txt",
+        "deterministic": "mei_observation",
         "value_type": "amount_usd_bn",
         "valid_range": [
           0.0,

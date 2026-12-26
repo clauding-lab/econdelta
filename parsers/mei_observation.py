@@ -27,6 +27,7 @@ _HEADINGS = {
     "reserve_money": "reserve money developments",
     "deficit_financing": "government deficit financing",
     "imports_lc": "custom-based import",
+    "remittance_by_country": "remittance inflow from top ten source countries",
 }
 
 
@@ -108,6 +109,18 @@ def _row_label(row: list[object]) -> str:
     return " ".join(parts)
 
 
+def _fiscal_label_period(label: str) -> date | None:
+    """Period end of "FY26", "July FY27", "July-October, FY27", or None if unreadable."""
+    fy = parse_fy_end(label)
+    if fy is None:
+        return None
+    if _FULL_FY_ROW.fullmatch(label):
+        return fy_month_end(fy, 6)
+    match = _YTD_FY_ROW.fullmatch(label)
+    month = _MONTHS.get(match["last"] or "july") if match else None
+    return fy_month_end(fy, month) if month else None
+
+
 def _deficit_row_period(row: list[object]) -> date | None:
     """The period end of a deficit-financing row, or None if it is not a data row.
 
@@ -116,17 +129,15 @@ def _deficit_row_period(row: list[object]) -> date | None:
     skipping it would quietly publish an older row as the latest.
     """
     label = _norm(row[0]) if row else ""
-    fy = parse_fy_end(label)
-    if _FULL_FY_ROW.fullmatch(label) and fy is not None:
-        return fy_month_end(fy, 6)
+    if _FULL_FY_ROW.fullmatch(label):
+        return _fiscal_label_period(label)
     # Captions, notes and the "1 | 2 | 3 | 4 = 2+3" column-number row.
     if label.isdigit() or not any(_DATA_CELL.match(_norm(cell)) for cell in row[1:]):
         return None
-    match = _YTD_FY_ROW.fullmatch(label)
-    month = _MONTHS.get(match["last"] or "july") if match else None
-    if fy is None or month is None:
+    period = _fiscal_label_period(label)
+    if period is None:
         raise ParseError(f"unreadable MEI deficit row label {label!r}")
-    return fy_month_end(fy, month)
+    return period
 
 
 def _row_index(table: list[list[object]], label: str, *, strategy: str | None = None) -> tuple[int, date | None]:
@@ -217,6 +228,54 @@ def _select_month_column(table: list[list[object]]) -> tuple[int, date, str]:
     return latest[0]
 
 
+def _select_country_remittance(table: list[list[object]], *, country: str) -> ParseResult:
+    """One country's fiscal-year-to-date remittance, in USD billion.
+
+    The table is two side-by-side halves (Country | Million USD | Share), one per
+    fiscal year. BB printed the current year on the left up to July 2026 and on
+    the right since, so the half is chosen by its own dated heading. A half whose
+    heading we cannot read raises: skipping it could publish last year's figure.
+    """
+    head = next((
+        index for index, row in enumerate(table)
+        if index > 0 and any(_norm(cell) == "country" for cell in row)
+    ), None)
+    if head is None:
+        raise ParseError("MEI remittance table is missing its Country header")
+    halves: list[tuple[date, int, str]] = []
+    for column, cell in enumerate(table[head]):
+        if _norm(cell) != "country":
+            continue
+        heading = str(table[head - 1][column] or "") if column < len(table[head - 1]) else ""
+        period = _fiscal_label_period(_norm(heading))
+        if period is None:
+            raise ParseError(f"unreadable MEI remittance period {heading!r}")
+        amount_head = _norm(table[head][column + 1]) if column + 1 < len(table[head]) else ""
+        if not any(marker in amount_head for marker in _USD_MILLION_MARKERS):
+            raise ParseError(f"MEI remittance amount is not in million USD: {amount_head!r}")
+        halves.append((period, column, heading))
+    # Same months, one fiscal year apart: a misprinted heading must not make
+    # last year's half look like the newer one.
+    halves.sort()
+    periods = [half[0] for half in halves]
+    if len(periods) != 2 or (periods[1].year - periods[0].year, periods[0].month) != (1, periods[1].month):
+        raise ParseError(f"MEI remittance halves are not one year apart: {[h[2] for h in halves]}")
+    period, column, heading = halves[1]
+    rows = [
+        row for row in table[head + 1:]
+        if column + 1 < len(row) and _norm(row[column]) == _norm(country)
+    ]
+    if len(rows) != 1:
+        raise ParseError(f"{len(rows)} MEI remittance rows for {country!r} in {heading!r}")
+    amount = _norm(rows[0][column + 1])
+    if not _NUMBER.fullmatch(amount):
+        raise ParseError(f"MEI remittance amount is not one number: {amount!r}")
+    return ParseResult(
+        value=_numeric(amount) / 1000, _parse_strategy="mei_observation",
+        source_as_of=period, unit="USD billion", release_status=_release_status(heading),
+    )
+
+
 def _select_observation(
     table: list[list[object]], *, selector: dict[str, Any], caption: str = "",
 ) -> ParseResult:
@@ -224,6 +283,10 @@ def _select_observation(
     row_selector = str(selector.get("row", ""))
     column_selector = str(selector.get("column", ""))
     unit = str(selector.get("unit", ""))
+    if selector.get("table") == "remittance_by_country":
+        if (column_selector, unit) != ("latest_fytd", "USD billion"):
+            raise ParseError(f"unsupported MEI remittance selector {selector!r}")
+        return _select_country_remittance(table, country=row_selector)
     if not _unit_in_table(table, unit, caption):
         raise ParseError(f"MEI table unit does not prove {unit!r}")
 
@@ -352,4 +415,10 @@ class MeiObservationParser:
             raise ParseError(f"no MEI table matched selector {selector!r}: {why}")
         if len(matches) != 1:
             raise ParseError(f"ambiguous MEI table for selector {selector!r}")
-        return matches[0]
+        result = matches[0]
+        if (
+            selector["table"] == "remittance_by_country"
+            and result.source_as_of > artifact.fetched_at.date()
+        ):
+            raise ParseError(f"MEI remittance period {result.source_as_of} is after the fetch")
+        return result

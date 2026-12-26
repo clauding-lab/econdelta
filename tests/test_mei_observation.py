@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import date, datetime, timezone
 from pathlib import Path
 
@@ -20,7 +21,7 @@ JUNE = ROOT / "tests/_pdfs/bb_mei_2026_june.pdf"
 def artifact(path: Path) -> FetchResult:
     return FetchResult(
         indicator_id="test_mei", artifact_path=path, artifact_type="pdf",
-        fetched_at=datetime(2026, 9, 1, tzinfo=timezone.utc),
+        fetched_at=datetime(2026, 12, 26, tzinfo=timezone.utc),
         source_url="https://www.bb.org.bd/mei.pdf", sha256="0" * 64, cache_hit=False,
     )
 
@@ -300,3 +301,97 @@ def test_net_repayment_is_inside_the_registry_range(indicator_id, value):
     entry = next(i for i in registry["indicators"] if i["id"] == indicator_id)
     low, high = entry["parse"]["valid_range"]
     assert low <= value <= high
+
+
+# --- 14.2 Remittance inflow from top ten source countries ---------------------
+
+NOVEMBER_REMITTANCE = ROOT / "tests/_pdfs/bb_mei_2026_november_p28.pdf"
+AUGUST_REMITTANCE = ROOT / "tests/_pdfs/bb_mei_2026_august_p28.pdf"
+_REMITTANCE = {
+    "table": "remittance_by_country", "row": "K.S.A.", "column": "latest_fytd",
+    "unit": "USD billion",
+}
+
+
+@pytest.mark.parametrize(
+    ("path", "expected", "period"),
+    [
+        # Current fiscal year on the LEFT, up to the July 2026 issue.
+        (JUNE, 5.28274, date(2026, 5, 31)),
+        (JULY, 0.58729, date(2026, 7, 31)),
+        # BB swapped the halves in August 2026: current year on the RIGHT.
+        (AUGUST_REMITTANCE, 1.14582, date(2026, 8, 31)),
+        (NOVEMBER_REMITTANCE, 2.759, date(2026, 11, 30)),
+    ],
+)
+def test_remittance_reads_the_current_fiscal_year_whichever_side_it_is_on(path, expected, period):
+    result = parse(path, **_REMITTANCE)
+    assert result.value == pytest.approx(expected)
+    assert result.source_as_of == period
+    assert result.unit == "USD billion"
+
+
+def test_remittance_is_the_named_country_not_the_top_rank():
+    """June's table ranks K.S.A. first this year but third last year."""
+    uk = parse(JUNE, **{**_REMITTANCE, "row": "U.K."})
+    assert uk.value == pytest.approx(4.67905)
+
+
+def _remittance_table(**changes: object) -> list[list[object]]:
+    table: list[list[object]] = [
+        ["Sl. No.", "July-October of FY26", None, None, "July-October of FY27", None, None],
+        [None, "Country", "Million USD", "Share", "Country", "Million USD", "Share"],
+        ["1", "K.S.A.", "1619", "15.96", "K.S.A.", "2199", "19.17"],
+    ]
+    for cell, value in changes.items():
+        row, column = (int(n) for n in cell.removeprefix("c").split("_"))
+        table[row][column] = value
+    return table
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"c0_4": "July-October"},            # current half lost its fiscal year
+        {"c0_4": "Jul-Oct FY27"},            # wording we cannot read
+        {"c0_4": "July-October of FY26"},    # both halves claim the same period
+        {"c1_5": "Crore Taka"},              # unit not proven
+        {"c1_4": "Rank"},                    # columns moved
+        {"c2_4": "U.K."},                    # country left the current year's top ten
+        {"c0_4": "July-September of FY27"},  # halves cover different months
+        {"c0_4": "July-October of FY28"},    # halves are not one year apart
+        {"c2_5": "2 199"},                   # a split number would read as 2
+        {"c2_5": "21\n99"},
+    ],
+)
+def test_remittance_refuses_rather_than_falling_back_to_last_year(changes):
+    from parsers.mei_observation import _select_observation
+    assert _select_observation(_remittance_table(), selector=_REMITTANCE).value == pytest.approx(2.199)
+    with pytest.raises(ParseError):
+        _select_observation(_remittance_table(**changes), selector=_REMITTANCE)
+
+
+def test_remittance_refuses_a_period_that_has_not_ended_yet():
+    """A year misprinted on last year's half (FY28 for FY26) still leaves the
+    halves one year apart; only the impossible date gives it away."""
+    early = replace(artifact(NOVEMBER_REMITTANCE), fetched_at=datetime(2026, 11, 29, tzinfo=timezone.utc))
+    with pytest.raises(ParseError, match="2026-11-30 is after the fetch"):
+        MeiObservationParser().parse(early, json.dumps(_REMITTANCE))
+
+
+def test_remittance_refuses_a_country_listed_twice():
+    from parsers.mei_observation import _select_observation
+    table = _remittance_table()
+    with pytest.raises(ParseError, match="2 MEI remittance rows"):
+        _select_observation([*table, table[2]], selector=_REMITTANCE)
+
+
+def test_remittance_registry_entry_never_asks_an_llm():
+    """The LLM picked either half of the table: 2.199 and 1.619 for one issue."""
+    config = json.loads((ROOT / "config/sources-v3.json").read_text())
+    entry = next(i for i in config["indicators"] if i["id"] == "remittance_by_country")
+    assert entry["parse"]["deterministic"] == "mei_observation"
+    assert "llm_prompt" not in entry["parse"]
+    assert entry["cumulative"] is True
+    result = MeiObservationParser().parse(artifact(NOVEMBER_REMITTANCE), entry["fetch"]["task"])
+    assert result.value == pytest.approx(2.759)
