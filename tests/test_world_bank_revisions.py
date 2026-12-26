@@ -121,7 +121,7 @@ def test_report_keeps_old_and_new_and_is_said_once(tmp_path, sent):
     findings = find(stored())
     report_revisions(findings, log_path=log, name="World Bank prices", labels=wb._PLAIN_NAMES)
     report_revisions(findings, log_path=log, name="World Bank prices", labels=wb._PLAIN_NAMES)
-    records = [json.loads(line) for line in log.read_text().splitlines()]
+    records = [r for r in map(json.loads, log.read_text().splitlines()) if r["notified"]]
     assert len(records) == 10 and len(sent) == 1
     first = next(r for r in records if (r["metric_id"], r["as_of"]) == (LNG, "2026-09-30"))
     assert (first["old"], first["new"], first["status"]) == (14.25, 16.26, "revised")
@@ -225,7 +225,8 @@ def test_a_second_correction_is_announced_and_the_first_stays_on_record(tmp_path
     report(find(row, {LNG: {SEP: 15.0}}), log)
     report(find(row, {LNG: {SEP: 16.26}}), log)
     assert len(sent) == 2
-    assert [json.loads(line)["new"] for line in log.read_text().splitlines()] == [15.0, 16.26]
+    records = [json.loads(line) for line in log.read_text().splitlines()]
+    assert [r["new"] for r in records if r["notified"]] == [15.0, 16.26]
 
 
 def test_a_damaged_log_line_does_not_stop_the_check(tmp_path, sent):
@@ -270,3 +271,46 @@ def test_the_database_read_cannot_use_up_the_jobs_time(nightly, monkeypatch):
     monkeypatch.setattr(wb, "get_metric_history_at", lambda keys, timeout: seen.append(timeout) or [])
     assert wb.main() == 0
     assert seen == [10]
+
+
+def test_a_disk_that_fills_up_stops_the_message(tmp_path, sent, monkeypatch):
+    """Opening a file can succeed on a full disk; it is the write that fails."""
+    class Full:
+        def __enter__(self): return self
+        def __exit__(self, *exc): return False
+        def write(self, text): return len(text)
+        def flush(self): raise OSError("No space left on device")
+
+    monkeypatch.setattr(Path, "open", lambda self, *a, **k: Full())
+    with pytest.raises(OSError):
+        report(find(stored()), tmp_path / "wb.jsonl")
+    assert sent == []
+
+
+@pytest.mark.parametrize(("factors", "status"), [
+    ((0.95, 0.952, 0.955), "possible misread"),   # rescaled downwards
+    ((0.95, 0.965, 0.98), "revised"),             # real corrections differ in size
+    ((1.004, 1.005, 1.006), "revised"),           # too small to be a new unit
+])
+def test_what_counts_as_a_rescaled_price(factors, status):
+    """Three months are enough to judge; a slip needs a second price, so only the rescale rule applies."""
+    official = {PALM: {d: v * f for d, v, f in zip(MONTHS, HELD[PALM], factors)}}
+    assert [f.status for f in find(stored(), official)] == [status] * 3
+
+
+def test_half_the_months_changing_is_not_a_slip():
+    official = {
+        PALM: {d: v * f for d, v, f in zip(MONTHS, HELD[PALM], (1.02, 1.05, 1, 1))},
+        WHEAT: {d: v * f for d, v, f in zip(MONTHS, HELD[WHEAT], (1.02, 1.05, 1, 1))},
+    }
+    assert {f.status for f in find(stored(), official)} == {"revised"}
+
+
+def test_the_time_limit_reaches_the_request():
+    from unittest.mock import MagicMock
+
+    from utils.supabase_reader import get_metric_history_at
+    session = MagicMock()
+    session.get.return_value = MagicMock(status_code=200, json=lambda: [])
+    get_metric_history_at([(LNG, "2026-09-30")], url="https://x.test", key="k", session=session, timeout=10)
+    assert session.get.call_args.kwargs["timeout"] == 10

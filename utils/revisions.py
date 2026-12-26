@@ -13,6 +13,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime, timezone
 from pathlib import Path
+from typing import TextIO
 
 from utils.notifier import notify
 
@@ -152,20 +153,26 @@ def report_revisions(
         for f in fresh
     ]
     checked_at = datetime.now(timezone.utc).isoformat()
+
+    def record(handle: TextIO, notified: bool) -> None:
+        for f in fresh:
+            entry = {
+                **asdict(f), "as_of": f.as_of.isoformat(),
+                "checked_at": checked_at, "notified": notified,
+            }
+            handle.write(json.dumps(entry) + "\n")
+        handle.flush()
+
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    # Open the log before sending: if it cannot be written, the same message
-    # would otherwise go out every night.
+    # Written before sending: if the log cannot be kept, the same message would
+    # otherwise go out every night. Written again once Discord has taken it.
     with log_path.open("a") as handle:
+        record(handle, notified=False)
         sent = notify(
             "info" if all(f.status == REVISED for f in fresh) else "warning",
             f"{name}: older months differ from the source",
             "Report only. Nothing was changed.\n" + "\n".join(lines),
         )
-        accepted = sent and os.environ.get("ECONDELTA_DRY_RUN", "0") != "1"
-        for f in fresh:
-            record = {
-                **asdict(f), "as_of": f.as_of.isoformat(),
-                "checked_at": checked_at, "notified": accepted,
-            }
-            handle.write(json.dumps(record) + "\n")
+        if sent and os.environ.get("ECONDELTA_DRY_RUN", "0") != "1":
+            record(handle, notified=True)
     return len(fresh)

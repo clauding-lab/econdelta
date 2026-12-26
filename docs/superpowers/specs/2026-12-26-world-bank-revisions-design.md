@@ -20,8 +20,8 @@ After the nightly save, compare the newest 12 months in the file already downloa
 we hold, and report the differences to a log and Discord. **It has no code that writes a price.**
 
 - **Rounding:** differences up to 0.1% are ignored.
-- **Size limit:** LNG 25%, palm oil and wheat 10%. Above it, the month is reported as "too large". A month we hold that
-  the file no longer prints is reported too.
+- **Size limit:** LNG 25%, palm oil and wheat 10%. Above it, the month is reported as "too large". A month we hold
+  whose cell is now blank is reported too; a whole row or column that disappears is not.
 - **Misread stops:** (a) every price has changed in more than half its months: the rows have
   probably slipped, so the whole file is held; (b) one price has 3 or more changes in the same
   direction, each at least 1% and within 1 point of each other: probably a unit change, so that
@@ -31,7 +31,8 @@ we hold, and report the differences to a log and Discord. **It has no code that 
 - **Existing months only:** a month we do not hold is not filled. Nothing is deleted.
 - **Said once:** the same finding is not repeated every night, unless Discord did not take it.
 - **Never breaks the nightly save:** an error here is a warning; the exit code does not change. The extra
-  database read is capped at 10 seconds because the whole job is stopped at 120.
+  database read may take 10 seconds to connect and 10 to answer, because the whole job is stopped
+  at 120.
 
 **Changed from the design as shown:** it said "stop if most months move together". All six LNG
 months moved for real, by different amounts, so a plain "most months" rule would block genuine
@@ -47,6 +48,7 @@ corrections. (a) and (b) are the patterns that point to a misread.
 
 Saving corrections (separate approval; switching it on would apply 10 of the 40 rows waiting in the
 26 December repair list), filling January to May 2026, and Bangladesh Bank figures.
+The Discord message has no room for a fourth price or a longer window; split it before adding one.
 
 ## Plan
 
