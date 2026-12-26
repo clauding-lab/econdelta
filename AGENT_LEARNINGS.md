@@ -37,6 +37,22 @@ When something ships broken, when a methodology gap is exposed, or when a smoke 
 
 ## Entries (most recent first)
 
+## 2026-12-26 — The briefing went quiet because an approval was waiting
+
+**Trigger:** `econdelta-briefing.service` showed as failed on 21 December. Seven of the last ten weekly briefings (19 October to 21 December) had been skipped.
+
+**What went wrong:** the freshness gate worked as designed; two different figures tripped it. From 26 October to 23 November `call_money_rate` had no reading after 19 October. On 14 and 21 December `gross_npl_ratio` was past its 165-day limit. The newer bad-loan figure had been found on 23 November and was waiting as `media_review` id 18. Each night the press screen logged it as "already in review" and moved on.
+
+**Lesson:** a step that waits for a person needs its own reminder. Without one, a waiting approval looks the same as nothing to do.
+
+**Prevention:** not built yet. Two small ideas for the owner: remind about a waiting figure when its metric nears the briefing limit, and record the skip reason in the briefing log.
+
+**Hotfix:** Adnan approved id 18 on 26 December (33.8 for 30 September 2026). Not yet confirmed in `metric_history` or by a published briefing.
+
+**Cross-references:** AGENTS.md landmines 27, 28, 48, 66.
+
+---
+
 ## 2026-12-26 — A report's cover month is not the month of every table inside it
 
 **Trigger:** building a repair list by comparing stored rows with the printed report. Import categories (27.245) and excess liquidity (480,442) had the right numbers under the wrong month.
