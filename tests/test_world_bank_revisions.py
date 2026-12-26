@@ -157,15 +157,116 @@ def nightly(monkeypatch, tmp_path, sent):
 
 def test_nightly_run_saves_only_the_newest_month(nightly, sent, monkeypatch):
     asked: list = []
-    monkeypatch.setattr(wb, "get_metric_history_at", lambda keys: asked.extend(keys) or stored())
+    monkeypatch.setattr(wb, "get_metric_history_at", lambda keys, timeout: asked.extend(keys) or stored())
     assert wb.main() == 0
     assert [(k["as_of"], set(k["data"])) for k in nightly] == [(date(2026, 11, 30), {LNG, PALM, WHEAT})]
     assert len(sent) == 1 and len(asked) == 33 and (LNG, "2026-11-30") not in asked
 
 
 def test_a_failed_revision_check_does_not_fail_the_nightly_save(nightly, sent, monkeypatch):
-    def broken(keys):
+    def broken(keys, timeout):
         raise RuntimeError("database not answering")
     monkeypatch.setattr(wb, "get_metric_history_at", broken)
     assert wb.main() == 0
     assert len(nightly) == 1 and sent[0][0] == "warning"
+
+
+# --- Gaps found by the independent review, 26 December 2026 --------------------
+
+SEP = date(2026, 9, 30)
+
+
+@pytest.mark.parametrize(("cell", "status"), [
+    ("27.86", "too large"), ("2786", "too large"), ("0", "too large"), ("…", "no longer printed"),
+])
+def test_a_gross_error_or_withdrawn_month_is_reported_not_dropped(monkeypatch, cell, status):
+    """Such a month used to be discarded for being out of range, so only moderate errors showed."""
+    real = wb._price_table
+
+    def altered(*args):
+        rows, columns, periods = real(*args)
+        row = next(n for n, period in periods if period == "2026M09")
+        return {**rows, row: {**rows[row], columns["Wheat, US SRW"]: cell}}, columns, periods
+
+    monkeypatch.setattr(wb, "_price_table", altered)
+    assert [(f.as_of, f.status) for f in find(stored()) if f.metric_id == WHEAT] == [(SEP, status)]
+
+
+def test_repaired_rows_still_give_away_a_slipped_file():
+    """They are never proposed, but they are evidence: without them too few months were left to judge."""
+    fixed = {(f.metric_id, f.as_of): f.new for f in find(stored())}
+    rows = [
+        {**r, "value": fixed[key], "source": "World Bank (reviewed source repair)"}
+        if (key := (r["metric_id"], date.fromisoformat(r["as_of"]))) in fixed else r
+        for r in stored()
+    ]
+    assert find(rows) == []
+    official = wb.parse_recent_months(WORKBOOK)
+    days = sorted(official[LNG])
+    for old, new in ((days, days[1:]), (days[1:], days)):
+        slipped = {m: {b: v[a] for a, b in zip(old, new)} for m, v in official.items()}
+        findings = find(rows, slipped)
+        assert findings and {f.status for f in findings} == {"possible misread"}
+        assert not {(f.metric_id, f.as_of) for f in findings} & set(fixed)
+
+
+def test_small_changes_in_different_directions_are_real_corrections():
+    official = {WHEAT: {day: value * factor for day, value, factor in
+                        zip(MONTHS, HELD[WHEAT], (1.004, 0.996, 1.002, 1, 1, 1, 1))}}
+    assert [f.status for f in find(stored(), official)] == ["revised"] * 3
+
+
+def report(findings, log):
+    return report_revisions(findings, log_path=log, name="World Bank prices", labels=wb._PLAIN_NAMES)
+
+
+def test_a_second_correction_is_announced_and_the_first_stays_on_record(tmp_path, sent):
+    log, row = tmp_path / "wb.jsonl", [r for r in stored() if (r["metric_id"], r["as_of"]) == (LNG, "2026-09-30")]
+    report(find(row, {LNG: {SEP: 15.0}}), log)
+    report(find(row, {LNG: {SEP: 16.26}}), log)
+    assert len(sent) == 2
+    assert [json.loads(line)["new"] for line in log.read_text().splitlines()] == [15.0, 16.26]
+
+
+def test_a_damaged_log_line_does_not_stop_the_check(tmp_path, sent):
+    log = tmp_path / "wb.jsonl"
+    report(find(stored()), log)
+    log.write_bytes(log.read_bytes() + b'{"metric_id": "lng\n\xff\xfe\n[]\n')
+    assert report(find(stored()), log) == 0
+    assert len(sent) == 1
+
+
+def test_nothing_is_sent_when_it_cannot_be_logged(tmp_path, sent):
+    """Sending first meant an unwritable log repeated the message every night."""
+    (tmp_path / "blocked").write_text("a file where the folder should be")
+    with pytest.raises(OSError):
+        report(find(stored()), tmp_path / "blocked/wb.jsonl")
+    assert sent == []
+
+
+def test_a_dry_run_does_not_silence_the_real_message(tmp_path, sent, monkeypatch):
+    monkeypatch.setenv("ECONDELTA_DRY_RUN", "1")
+    report(find(stored()), tmp_path / "wb.jsonl")
+    monkeypatch.setenv("ECONDELTA_DRY_RUN", "0")
+    assert report(find(stored()), tmp_path / "wb.jsonl") == 10
+
+
+def test_a_suspect_figure_is_marked_in_the_message(tmp_path, sent):
+    rows = [{"metric_id": WHEAT, "as_of": "2026-09-30", "value": 100.0, "source": SOURCE}]
+    report(find(rows), tmp_path / "wb.jsonl")
+    assert sent[0][2].endswith("source now says 278.60 (+178.6%) - too large, check by hand")
+    report(find(rows, {WHEAT: {SEP: None}}), tmp_path / "wb.jsonl")
+    assert sent[1][2].endswith("we hold 100.00 - no longer printed, check by hand")
+
+
+def test_a_reading_fault_in_the_check_does_not_fail_the_nightly_save(nightly, sent, monkeypatch):
+    monkeypatch.setattr(wb, "parse_recent_months", lambda content: 1 / 0)
+    assert wb.main() == 0
+    assert len(nightly) == 1 and sent[0][0] == "warning"
+
+
+def test_the_database_read_cannot_use_up_the_jobs_time(nightly, monkeypatch):
+    seen: list = []
+    monkeypatch.setattr(wb, "get_metric_history_at", lambda keys, timeout: seen.append(timeout) or [])
+    assert wb.main() == 0
+    assert seen == [10]

@@ -20,14 +20,18 @@ After the nightly save, compare the newest 12 months in the file already downloa
 we hold, and report the differences to a log and Discord. **It has no code that writes a price.**
 
 - **Rounding:** differences up to 0.1% are ignored.
-- **Size limit:** LNG 25%, palm oil and wheat 10%. Above it, the month is reported as "too large".
+- **Size limit:** LNG 25%, palm oil and wheat 10%. Above it, the month is reported as "too large". A month we hold that
+  the file no longer prints is reported too.
 - **Misread stops:** (a) every price has changed in more than half its months: the rows have
-  probably slipped, so the whole file is held; (b) one price has 3 or more changes, all of the same
-  proportion within 1 point: probably a unit change, so that price is held.
-- **Protected rows:** a row whose source is not "World Bank Pink Sheet" is never proposed.
+  probably slipped, so the whole file is held; (b) one price has 3 or more changes in the same
+  direction, each at least 1% and within 1 point of each other: probably a unit change, so that
+  price is held. A price needs 3 comparable months to be judged, and (a) needs 2 such prices.
+- **Protected rows:** a row whose source is not "World Bank Pink Sheet" is never proposed. It still
+  counts as evidence for the misread stops.
 - **Existing months only:** a month we do not hold is not filled. Nothing is deleted.
 - **Said once:** the same finding is not repeated every night, unless Discord did not take it.
-- **Never breaks the nightly save:** any fault here is a warning; the exit code does not change.
+- **Never breaks the nightly save:** an error here is a warning; the exit code does not change. The extra
+  database read is capped at 10 seconds because the whole job is stopped at 120.
 
 **Changed from the design as shown:** it said "stop if most months move together". All six LNG
 months moved for real, by different amounts, so a plain "most months" rule would block genuine

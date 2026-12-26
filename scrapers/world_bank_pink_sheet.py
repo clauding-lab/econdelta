@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import calendar
 import logging
+import math
 import re
 import sys
 import zipfile
@@ -108,6 +109,7 @@ _PLAIN_NAMES = {
     "wheat_price_usd_mt": "Wheat ($ per tonne)",
 }
 REVISION_MONTHS = 12
+_REVISION_READ_TIMEOUT = 10  # seconds; the whole job is killed at 120
 REVISION_LOG = Path(__file__).resolve().parents[1] / "data/revisions/world_bank_pink_sheet.jsonl"
 
 # Row where the commodity-name header lives, and where the unit labels live, on the
@@ -316,38 +318,41 @@ def parse_pink_sheet(
 
 def parse_recent_months(
     workbook_bytes: bytes, *, months: int = REVISION_MONTHS
-) -> dict[str, dict[date, float]]:
+) -> dict[str, dict[date, float | None]]:
     """{metric_id: {month_end: price}} for the newest ``months`` months.
 
-    A month with no price, or one outside the metric's valid_range, is left out.
+    None where the sheet has no number. A price outside the metric's valid_range
+    is kept: the comparison must report it, not lose it.
     """
     rows, label_to_col, period_rows = _price_table(workbook_bytes, TARGETS, PRICES_SHEET_NAME)
     newest = sorted(period_rows)[-months:]
     out: dict[str, dict[date, float]] = {}
     for label, column in label_to_col.items():
-        metric_id, (low, high) = TARGETS[label]
-        prices: dict[date, float] = {}
+        prices: dict[date, float | None] = {}
         for row_number, period in newest:
             try:
                 value = float(rows[row_number].get(column, ""))
             except ValueError:
-                continue
-            if low <= value <= high:
-                prices[_period_to_as_of(period)] = value
-        out[metric_id] = prices
+                value = math.nan
+            prices[_period_to_as_of(period)] = value if math.isfinite(value) else None
+        out[TARGETS[label][0]] = prices
     return out
 
 
 def check_revisions(workbook_bytes: bytes, saved_as_of: date) -> None:
-    """Report older months the World Bank has corrected. Never writes a price,
-    and never fails the nightly save that has already happened."""
+    """Report older months the World Bank has corrected.
+
+    Never writes a price. Runs after the nightly save, and a fault here is a
+    warning, not a failed run.
+    """
     try:
         official = {
             metric_id: {day: value for day, value in months.items() if day < saved_as_of}
             for metric_id, months in parse_recent_months(workbook_bytes).items()
         }
         stored = get_metric_history_at(
-            [(metric_id, day.isoformat()) for metric_id, months in official.items() for day in months]
+            [(metric_id, day.isoformat()) for metric_id, months in official.items() for day in months],
+            timeout=_REVISION_READ_TIMEOUT,
         )
         findings = find_revisions(stored, official, limits=REVISION_LIMITS, source=_SOURCE)
         reported = report_revisions(

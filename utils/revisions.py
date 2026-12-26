@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime, timezone
@@ -21,10 +22,12 @@ REVISED = "revised"
 TOO_LARGE = "too large"
 MISREAD = "possible misread"
 UNUSABLE = "cannot compare"
+NOT_PRINTED = "no longer printed"
 
 _ROUNDING = 0.001  # sources print rounded values; 980.51 against 980.0 is not a revision
 _MIN_MONTHS = 3  # fewer months than this cannot show a pattern
-_SAME_SHIFT_POINTS = 1.0
+_SAME_SHIFT = 0.01
+_SMALLEST_SHIFT = 0.01  # three small corrections always lie within a point of each other
 
 
 @dataclass(frozen=True)
@@ -32,7 +35,7 @@ class Finding:
     metric_id: str
     as_of: date
     old: object
-    new: float
+    new: float | None
     change_pct: float | None
     status: str
 
@@ -45,59 +48,64 @@ def _number(value: object) -> float | None:
 
 def find_revisions(
     stored: Iterable[Mapping[str, object]],
-    official: Mapping[str, Mapping[date, float]],
+    official: Mapping[str, Mapping[date, float | None]],
     *,
     limits: Mapping[str, float],
     source: str,
 ) -> list[Finding]:
     """Differences between stored rows and the source's current figures.
 
-    Only rows carrying ``source`` are compared, so a hand repair (which carries
-    its own label) is never proposed. ``limits`` is the largest believable
-    change per metric, as a fraction.
+    Only rows carrying ``source`` are proposed: a hand repair carries its own
+    label. Repaired rows still count as evidence when judging whether the file
+    was misread. ``limits`` is the largest believable change per metric, as a
+    fraction. An official value of None is a month the source no longer prints.
     """
-    compared: dict[str, int] = {}
-    findings: dict[str, list[Finding]] = {}
+    changes: dict[str, list[float]] = {}  # per metric, every month compared, unchanged ones as 0
+    findings: list[Finding] = []
     for row in stored:
         metric_id, as_of = str(row["metric_id"]), date.fromisoformat(str(row["as_of"])[:10])
-        new = official.get(metric_id, {}).get(as_of)
-        if new is None or row.get("source") != source:
+        if as_of not in official.get(metric_id, {}):
             continue
-        compared[metric_id] = compared.get(metric_id, 0) + 1
-        old = _number(row.get("value"))
-        if old is None:
+        new, old = official[metric_id][as_of], _number(row.get("value"))
+        if new is None:
+            held = row.get("value") if old is None else old
+            finding = Finding(metric_id, as_of, held, None, None, NOT_PRINTED)
+        elif old is None:
             finding = Finding(metric_id, as_of, str(row.get("value")), new, None, UNUSABLE)
         else:
             change = new / old - 1
-            if abs(change) <= _ROUNDING:
+            moved = abs(change) > _ROUNDING
+            changes.setdefault(metric_id, []).append(change if moved else 0.0)
+            if not moved:
                 continue
             status = REVISED if abs(change) <= limits[metric_id] else TOO_LARGE
             finding = Finding(metric_id, as_of, old, new, round(change * 100, 2), status)
-        findings.setdefault(metric_id, []).append(finding)
+        if row.get("source") == source:
+            findings.append(finding)
 
-    held = _misread_metrics(compared, findings)
-    return [
-        replace(f, status=MISREAD) if metric_id in held else f
-        for metric_id in sorted(findings)
-        for f in sorted(findings[metric_id], key=lambda item: item.as_of)
-    ]
+    misread = _misread_metrics(changes)
+    return sorted(
+        (
+            replace(f, status=MISREAD) if f.metric_id in misread and f.change_pct is not None else f
+            for f in findings
+        ),
+        key=lambda f: (f.metric_id, f.as_of),
+    )
 
 
-def _misread_metrics(
-    compared: Mapping[str, int], findings: Mapping[str, list[Finding]]
-) -> set[str]:
+def _misread_metrics(changes: Mapping[str, list[float]]) -> set[str]:
     """Metrics whose changes look like a misread file rather than real corrections."""
-    judged = [m for m, count in compared.items() if count >= _MIN_MONTHS]
+    judged = {m: [c for c in all_ if c] for m, all_ in changes.items() if len(all_) >= _MIN_MONTHS}
     # Rows slipped by a month: every metric moves in most of its months.
-    if len(judged) > 1 and all(len(findings.get(m, [])) * 2 > compared[m] for m in judged):
-        return set(findings)
+    if len(judged) > 1 and all(len(moved) * 2 > len(changes[m]) for m, moved in judged.items()):
+        return set(changes)
     # A new unit or base: one metric moves by the same proportion every time.
-    held = set()
-    for metric_id, items in findings.items():
-        changes = [f.change_pct for f in items if f.change_pct is not None]
-        if len(changes) >= _MIN_MONTHS and max(changes) - min(changes) <= _SAME_SHIFT_POINTS:
-            held.add(metric_id)
-    return held
+    return {
+        m for m, moved in judged.items()
+        if len(moved) >= _MIN_MONTHS
+        and max(moved) - min(moved) <= _SAME_SHIFT
+        and (min(moved) >= _SMALLEST_SHIFT or max(moved) <= -_SMALLEST_SHIFT)
+    }
 
 
 def _shown(value: object) -> str:
@@ -109,7 +117,7 @@ def _already_reported(log_path: Path) -> dict[tuple[str, str], tuple]:
     seen: dict[tuple[str, str], tuple] = {}
     if not log_path.exists():
         return seen
-    for line in log_path.read_text().splitlines():
+    for line in log_path.read_text(errors="replace").splitlines():
         try:
             record = json.loads(line)
             if record["notified"]:
@@ -137,19 +145,23 @@ def report_revisions(
     if not fresh:
         return 0
     lines = [
-        f"{labels[f.metric_id]}, {f.as_of:%b %Y}: we hold {_shown(f.old)}, source now says {_shown(f.new)}"
+        f"{labels[f.metric_id]}, {f.as_of:%b %Y}: we hold {_shown(f.old)}"
+        + (f", source now says {_shown(f.new)}" if f.new is not None else "")
         + (f" ({f.change_pct:+.1f}%)" if f.change_pct is not None else "")
         + ("" if f.status == REVISED else f" - {f.status}, check by hand")
         for f in fresh
     ]
-    accepted = notify(
-        "info" if all(f.status == REVISED for f in fresh) else "warning",
-        f"{name}: older months differ from the source",
-        "Report only. Nothing was changed.\n" + "\n".join(lines),
-    )
     checked_at = datetime.now(timezone.utc).isoformat()
     log_path.parent.mkdir(parents=True, exist_ok=True)
+    # Open the log before sending: if it cannot be written, the same message
+    # would otherwise go out every night.
     with log_path.open("a") as handle:
+        sent = notify(
+            "info" if all(f.status == REVISED for f in fresh) else "warning",
+            f"{name}: older months differ from the source",
+            "Report only. Nothing was changed.\n" + "\n".join(lines),
+        )
+        accepted = sent and os.environ.get("ECONDELTA_DRY_RUN", "0") != "1"
         for f in fresh:
             record = {
                 **asdict(f), "as_of": f.as_of.isoformat(),

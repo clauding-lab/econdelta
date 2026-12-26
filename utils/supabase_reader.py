@@ -113,7 +113,8 @@ _METRIC_ID = re.compile(r"[A-Za-z0-9_-]+")
 
 def get_metric_history_at(keys: Iterable[tuple[str, str]], *, url: str | None = None,
                           key: str | None = None,
-                          session: requests.Session | None = None) -> list[dict[str, Any]]:
+                          session: requests.Session | None = None,
+                          timeout: int = _DEFAULT_TIMEOUT) -> list[dict[str, Any]]:
     """The exact ``(metric_id, as_of)`` rows of the DAILY ``metric_history`` -- one request, any age.
 
     Daily sibling of ``get_metric_history_monthly_at`` for receipts that read back the keys
@@ -131,7 +132,7 @@ def get_metric_history_at(keys: Iterable[tuple[str, str]], *, url: str | None = 
         raise ValueError(f"metric id(s) cannot be read back by exact key: {len(unsafe)}")
     path = (f"metric_history?select=metric_id,as_of,value,source"
             f"&metric_id=in.({','.join(ids)})&as_of=in.({','.join(days)})")
-    rows = _get(path, url=url, key=key, session=session)
+    rows = _get(path, url=url, key=key, session=session, timeout=timeout)
     return [r for r in rows if (r.get("metric_id"), str(r.get("as_of"))[:10]) in wanted]
 
 
