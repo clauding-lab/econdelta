@@ -15,7 +15,7 @@ import pdfplumber
 
 from fetchers.base import FetchResult
 from parsers.base import ParseError, ParseResult
-from parsers.periods import fy_month_end, parse_fy_end, parse_month_year
+from parsers.periods import fy_month_end, month_end, parse_fy_end, parse_month_year
 from parsers.registry import register
 
 _NUMBER = re.compile(r"(?<![\w.])[-+]?\d[\d,]*(?:\.\d+)?(?![\w.])")
@@ -28,6 +28,8 @@ _HEADINGS = {
     "deficit_financing": "government deficit financing",
     "imports_lc": "custom-based import",
     "remittance_by_country": "remittance inflow from top ten source countries",
+    "import_categories": "category-wise breakdown of custom-based import",
+    "liquid_assets": "bank group-wise liquid assets",
 }
 
 
@@ -228,13 +230,123 @@ def _select_month_column(table: list[list[object]]) -> tuple[int, date, str]:
     return latest[0]
 
 
+def _newer_fiscal_year(headings: list[tuple[int, object]]) -> tuple[int, date, str]:
+    """The current-year column among BB's two side-by-side fiscal years.
+
+    BB has printed the current year on either side, so it is chosen by its own
+    dated heading. A heading we cannot read raises: skipping it could publish
+    last year's figure.
+    """
+    dated: list[tuple[date, int, str]] = []
+    for column, cell in headings:
+        period = _fiscal_label_period(_norm(cell))
+        if period is None:
+            raise ParseError(f"unreadable MEI fiscal-year heading {cell!r}")
+        dated.append((period, column, str(cell)))
+    # Same months, one fiscal year apart: a misprinted heading must not make
+    # last year's column look like the newer one.
+    dated.sort()
+    periods = [item[0] for item in dated]
+    if len(periods) != 2 or (periods[1].year - periods[0].year, periods[0].month) != (1, periods[1].month):
+        raise ParseError(f"MEI fiscal-year columns are not one year apart: {[d[2] for d in dated]}")
+    period, column, heading = dated[1]
+    return column, period, heading
+
+
+def _only_total_row(table: list[list[object]]) -> list[object]:
+    rows = [row for row in table if row and _norm(row[0]) == "total"]
+    if len(rows) != 1:
+        raise ParseError(f"{len(rows)} MEI total rows, expected one")
+    return rows[0]
+
+
+def _whole_number_cell(row: list[object], column: int) -> float:
+    """A cell that is exactly one number; "27 245" must never read as 27."""
+    text = _norm(row[column]) if column < len(row) else ""
+    if not _NUMBER.fullmatch(text):
+        raise ParseError(f"MEI cell is not one number: {text!r}")
+    return _numeric(text)
+
+
+def _select_import_total(table: list[list[object]]) -> ParseResult:
+    """Customs-based imports, fiscal year to date, in USD billion.
+
+    The table runs a month behind the issue's cover, so its own heading
+    ("July-October, FY27P") is the only date that may be used.
+    """
+    if not _unit_in_table(table, "USD million"):
+        raise ParseError("MEI import-category table is not in million USD")
+    head = next((row for row in table if row and _norm(row[0]) == "particulars"), None)
+    if head is None or len(head) < 4 or not _norm(head[3]).startswith("changes"):
+        raise ParseError("MEI import-category columns have moved")
+    column, period, heading = _newer_fiscal_year([(1, head[1]), (2, head[2])])
+    return ParseResult(
+        value=_whole_number_cell(_only_total_row(table), column) / 1000,
+        _parse_strategy="mei_observation", source_as_of=period,
+        unit="USD billion", release_status=_release_status(heading),
+    )
+
+
+_STOCK_HEADING = re.compile(r"(?:as of )?end (?P<month>[a-z]+) (?P<year>\d{4})(?:[pr]\d*)?")
+
+
+def _select_excess_liquidity(table: list[list[object]]) -> ParseResult:
+    """All banks' total liquid assets less the required minimum, in BDT crore.
+
+    BB prints this table one to five months behind the issue's cover, and has
+    reprinted an old one unchanged, so only "End October 2026P" dates it.
+    """
+    if not _unit_in_table(table, "BDT crore"):
+        raise ParseError("MEI liquid-assets table is not in crore Taka")
+    head = next((
+        index for index, row in enumerate(table) if row and _norm(row[0]) == "bank group"
+    ), None)
+    if head is None or head + 1 >= len(table):
+        raise ParseError("MEI liquid-assets table is missing its header")
+    dated: list[tuple[date, int, str]] = []
+    for column, cell in enumerate(table[head][1:], start=1):
+        if not _norm(cell):
+            continue
+        match = _STOCK_HEADING.fullmatch(_norm(cell))
+        month = _MONTHS.get(match["month"]) if match else None
+        if month is None:
+            raise ParseError(f"unreadable MEI liquid-assets heading {cell!r}")
+        dated.append((month_end(int(match["year"]), month), column, str(cell)))
+    # An older comparison month on the left, the current month's block on its right.
+    if len(dated) != 2 or dated[0][0] >= dated[1][0]:
+        raise ParseError(f"MEI liquid-assets months are not older then newer: {[d[2] for d in dated]}")
+    period, start, heading = dated[1]
+
+    def amount(name: str) -> float:
+        columns = [
+            column for column, cell in enumerate(table[head + 1])
+            if column >= start and _norm(cell).startswith(name)
+        ]
+        if len(columns) != 1:
+            raise ParseError(f"ambiguous or missing MEI liquid-assets column {name!r}")
+        return _whole_number_cell(total, columns[0])
+
+    total = _only_total_row(table)
+    return ParseResult(
+        value=round(amount("total liquid assets") - amount("minimum required liquid assets"), 2),
+        _parse_strategy="mei_observation", source_as_of=period,
+        unit="BDT crore", release_status=_release_status(heading),
+    )
+
+
+# Tables read whole by their own selector: (row, column, unit) is fixed, so a
+# mistyped registry entry fails instead of reading something else.
+_WHOLE_TABLE_SELECTORS = {
+    "import_categories": (("TOTAL", "latest_fytd", "USD billion"), _select_import_total),
+    "liquid_assets": (("Total", "excess", "BDT crore"), _select_excess_liquidity),
+}
+
+
 def _select_country_remittance(table: list[list[object]], *, country: str) -> ParseResult:
     """One country's fiscal-year-to-date remittance, in USD billion.
 
     The table is two side-by-side halves (Country | Million USD | Share), one per
-    fiscal year. BB printed the current year on the left up to July 2026 and on
-    the right since, so the half is chosen by its own dated heading. A half whose
-    heading we cannot read raises: skipping it could publish last year's figure.
+    fiscal year: current year on the left up to July 2026, on the right since.
     """
     head = next((
         index for index, row in enumerate(table)
@@ -242,36 +354,24 @@ def _select_country_remittance(table: list[list[object]], *, country: str) -> Pa
     ), None)
     if head is None:
         raise ParseError("MEI remittance table is missing its Country header")
-    halves: list[tuple[date, int, str]] = []
+    halves: list[tuple[int, object]] = []
     for column, cell in enumerate(table[head]):
         if _norm(cell) != "country":
             continue
-        heading = str(table[head - 1][column] or "") if column < len(table[head - 1]) else ""
-        period = _fiscal_label_period(_norm(heading))
-        if period is None:
-            raise ParseError(f"unreadable MEI remittance period {heading!r}")
+        heading = table[head - 1][column] if column < len(table[head - 1]) else ""
         amount_head = _norm(table[head][column + 1]) if column + 1 < len(table[head]) else ""
         if not any(marker in amount_head for marker in _USD_MILLION_MARKERS):
             raise ParseError(f"MEI remittance amount is not in million USD: {amount_head!r}")
-        halves.append((period, column, heading))
-    # Same months, one fiscal year apart: a misprinted heading must not make
-    # last year's half look like the newer one.
-    halves.sort()
-    periods = [half[0] for half in halves]
-    if len(periods) != 2 or (periods[1].year - periods[0].year, periods[0].month) != (1, periods[1].month):
-        raise ParseError(f"MEI remittance halves are not one year apart: {[h[2] for h in halves]}")
-    period, column, heading = halves[1]
+        halves.append((column, heading))
+    column, period, heading = _newer_fiscal_year(halves)
     rows = [
         row for row in table[head + 1:]
         if column + 1 < len(row) and _norm(row[column]) == _norm(country)
     ]
     if len(rows) != 1:
         raise ParseError(f"{len(rows)} MEI remittance rows for {country!r} in {heading!r}")
-    amount = _norm(rows[0][column + 1])
-    if not _NUMBER.fullmatch(amount):
-        raise ParseError(f"MEI remittance amount is not one number: {amount!r}")
     return ParseResult(
-        value=_numeric(amount) / 1000, _parse_strategy="mei_observation",
+        value=_whole_number_cell(rows[0], column + 1) / 1000, _parse_strategy="mei_observation",
         source_as_of=period, unit="USD billion", release_status=_release_status(heading),
     )
 
@@ -287,6 +387,11 @@ def _select_observation(
         if (column_selector, unit) != ("latest_fytd", "USD billion"):
             raise ParseError(f"unsupported MEI remittance selector {selector!r}")
         return _select_country_remittance(table, country=row_selector)
+    if selector.get("table") in _WHOLE_TABLE_SELECTORS:
+        expected, select = _WHOLE_TABLE_SELECTORS[selector["table"]]
+        if (row_selector, column_selector, unit) != expected:
+            raise ParseError(f"unsupported MEI selector {selector!r}")
+        return select(table)
     if not _unit_in_table(table, unit, caption):
         raise ParseError(f"MEI table unit does not prove {unit!r}")
 
@@ -417,8 +522,8 @@ class MeiObservationParser:
             raise ParseError(f"ambiguous MEI table for selector {selector!r}")
         result = matches[0]
         if (
-            selector["table"] == "remittance_by_country"
+            selector["table"] in {"remittance_by_country", *_WHOLE_TABLE_SELECTORS}
             and result.source_as_of > artifact.fetched_at.date()
         ):
-            raise ParseError(f"MEI remittance period {result.source_as_of} is after the fetch")
+            raise ParseError(f"MEI period {result.source_as_of} is after the fetch")
         return result

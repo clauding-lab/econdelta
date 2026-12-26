@@ -37,6 +37,24 @@ When something ships broken, when a methodology gap is exposed, or when a smoke 
 
 ## Entries (most recent first)
 
+## 2026-12-26 — A report's cover month is not the month of every table inside it
+
+**Trigger:** building a repair list by comparing stored rows with the printed report. Import categories (27.245) and excess liquidity (480,442) had the right numbers under the wrong month.
+
+**What went wrong:** the exact reader (`pdf_table_row`) could not follow a prose instruction, so an LLM supplied the number and the date came from the issue's cover. Bangladesh Bank prints some tables a month or more behind the cover. Nothing failed: the value was right, the date looked fresh, and every freshness check passed because the date was too new, not too old.
+
+**Lesson:** a date must come from the same place as its number. A document-level date is a guess about every table inside it.
+
+**Second lesson:** a wrong date breaks things far away. `slr_utilisation_pct` went missing on 19 October because it needs two inputs with the same date, and nobody linked the two.
+
+**Prevention:** `tests/test_mei_table_periods.py` reads real pages from the June, July, August, October and November issues, including the one that reprinted an old table.
+
+**Hotfix:** both figures now use `mei_observation`, dated by the table's own heading. The stored rows need a separate approved repair: `docs/reviews/2026-12-26-late-dated-rows.md`.
+
+**Cross-references:** AGENTS.md landmines 26, 29, 47, 65.
+
+---
+
 ## 2026-12-26 — The page still loaded and the PDF still parsed, but the shape had changed
 
 **Trigger:** a read-only check of the 26 Dec run. The run was green, but the log showed `private_sector_credit_yoy_pct` on day 18 of its hold-over and `remittance_by_country` held back by the cumulative guard.
