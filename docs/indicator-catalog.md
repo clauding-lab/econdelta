@@ -141,7 +141,7 @@ Read the data contract for column semantics and query examples: [`data-contract.
 | monetary_aggregates | `currency_outside_bank` | `amount_bdt_crore` | monthly | BB | [0.0, 5000000.0] | Currency Outside Bank |
 | monetary_aggregates | `deposits_held_with_bb_crr` | `amount_bdt_crore` | monthly | BB | [0.0, 5000000.0] | Deposits held with BB (CRR) |
 | monetary_aggregates | `deposits_of_the_system` | `amount_bdt_crore` | monthly | BB | [0.0, 30000000.0] | Deposits of the system |
-| monetary_aggregates | `excess_liquid_asset_total_minimum` | `amount_bdt_crore` | monthly | BB | [0.0, 5000000.0] | Excess Liquid Asset (Total-Minimum) |
+| monetary_aggregates | `excess_liquid_asset_total_minimum` | `amount_bdt_crore` | quarterly | BB | [0.0, 5000000.0] | Excess Liquid Asset (Total-Minimum) |
 | monetary_aggregates | `m2_growth_yoy_pct` | `percent` | monthly | BB | [-10.0, 40.0] | M2 (Broad Money) Growth YoY |
 | monetary_aggregates | `money_multiplier` | `ratio` | monthly | BB | [1.0, 20.0] | Money Multiplier |
 | monetary_aggregates | `nsc_outstanding` | `amount_bdt_crore` | monthly | BB | [0.0, 5000000.0] | NSC outstanding |
@@ -150,7 +150,7 @@ Read the data contract for column semantics and query examples: [`data-contract.
 | monetary_aggregates | `reserve_money` | `amount_bdt_crore` | weekly | BB | [0.0, 10000000.0] | Reserve Money |
 | monetary_aggregates (brief alias) | `banking_broad_money` | `amount_bdt_crore` | monthly | BB | [0.0, 30000000.0] | Alias of `broad_money` — Broad Money |
 | monetary_aggregates (brief alias) | `banking_deposits` | `amount_bdt_crore` | monthly | BB | [0.0, 30000000.0] | Alias of `deposits_of_the_system` — Deposits of the system |
-| monetary_aggregates (brief alias) | `banking_excess_liquid` | `amount_bdt_crore` | monthly | BB | [0.0, 5000000.0] | Alias of `excess_liquid_asset_total_minimum` — Excess Liquid Asset (Total-Minimum) |
+| monetary_aggregates (brief alias) | `banking_excess_liquid` | `amount_bdt_crore` | quarterly | BB | [0.0, 5000000.0] | Alias of `excess_liquid_asset_total_minimum` — Excess Liquid Asset (Total-Minimum) |
 | monetary_aggregates (brief alias) | `banking_money_multiplier` | `ratio` | monthly | BB | [1.0, 20.0] | Alias of `money_multiplier` — Money Multiplier |
 | monetary_aggregates (brief alias) | `banking_reserve_money` | `amount_bdt_crore` | weekly | BB | [0.0, 10000000.0] | Alias of `reserve_money` — Reserve Money |
 | monetary_aggregates (brief alias) | `macro_credit_growth` | `percent` | monthly | BB | [-30.0, 50.0] | Alias of `private_sector_credit_yoy_pct` — Private Sector Credit Growth YoY |
